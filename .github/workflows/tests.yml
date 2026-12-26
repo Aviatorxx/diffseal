@@ -10,17 +10,21 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.9", "3.12", "3.13"]
+        python-version: ["3.9", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Configure git identity for integration tests
+        run: |
+          git config --global user.name "diffseal-ci"
+          git config --global user.email "ci@diffseal.local"
       - name: Verify CLI version and doctor
         run: |
           python3 skills/diffseal/scripts/diffseal.py --version
           python3 skills/diffseal/scripts/diffseal.py doctor --json
-      - name: Run unit tests
+      - name: Run full unit and git integration test suite
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
       - name: Test conflict-safe installer
         run: bash tests/test_install.sh

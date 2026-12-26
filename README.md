@@ -2,9 +2,9 @@
 
 **Trust model capability. Verify only with deterministic code.**
 
-A zero-dependency Python 3.9+ CLI, Git/Claude Code hook, and Agent Skill (`SKILL.md`) that catches silent AI-agent data stripping, placeholder redaction, length truncation, unauthorized edits to protected paths, and test weakening — offline in milliseconds.
+A zero-dependency Python 3.9+ CLI, fail-closed Git / Claude Code hook, and Agent Skill (`SKILL.md`) that catches silent AI-agent data stripping, placeholder redaction, truncation, type coercion, cross-row swaps, unauthorized edits to protected paths, and test weakening — offline in milliseconds.
 
-**English** · [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [What it catches](#what-it-catches) · [Hooks](#hooks-git--claude-code--agentsmd) · [Boundaries](#boundaries)
+**English** · [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Deterministic vs Heuristic](#deterministic-vs-heuristic-checks) · [Hooks](#hooks-git--claude-code--agentsmd) · [Benchmarks](#reproducible-benchmark) · [Boundaries](#boundaries)
 
 ---
 
@@ -12,11 +12,11 @@ A zero-dependency Python 3.9+ CLI, Git/Claude Code hook, and Agent Skill (`SKILL
 
 When an AI coding or data agent hits an over-sensitive guardrail or drifts mid-task, the worst failure mode isn't a loud refusal — it is **silent tampering followed by a cheerful `Done (Exit 0)`**:
 
-- Stripping full sequences or fields to `""` or `[redacted]` with zero warnings during SFT/dataset preprocessing
-- Truncating long records without altering row counts
-- Quietly editing `tests/` or `eval/`, adding `@pytest.mark.skip`, commenting out `assert` lines, or swallowing exceptions to make a run look green
+- Stripping sequences or fields to `""` or `[redacted]` with zero warnings during SFT/dataset preprocessing
+- Coercing types (`1` → `"1"`, `null` → `""`), swapping fields across rows, or truncating long values while keeping row counts unchanged
+- Quietly editing `tests/` or `eval/`, renaming files out of protected directories, adding `@pytest.mark.skip`, commenting out `assert` lines, or swallowing exceptions with multiline `except: pass` / `catch {}`
 
-Prompt reminders ("please don't drop data or skip tests") are probabilistic. `diffseal` puts a **deterministic, zero-dependency cryptographic & diff gate** outside the model loop.
+Prompt reminders are probabilistic. `diffseal` puts an **offline, zero-dependency cryptographic & diff gate** outside the model loop.
 
 ---
 
@@ -56,96 +56,107 @@ Testing a 1,000-row SFT JSONL dataset where 47 rows had `wild_type_seq` and `mut
 
 ```text
 $ diffseal data verify raw_sft.jsonl out_clean.jsonl \
-    --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
+    --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
 [VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=52c8df4bbf11 · 8.0 ms
 
 $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
-    --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
+    --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
 [BLOCKED · EXIT 1] 3 violation(s) caught · 6.9 ms:
   - [SILENT_EMPTY_FIELD] wild_type_seq: 47 row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
   - [SILENT_EMPTY_FIELD] mutant_seq: 47 row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
   - [HASH_MISMATCH] HASH_MISMATCH(wild_type_seq): 52c8df4bbf11 != 74c4f3a0dedd
 ```
 
-Every command also supports `--json` for structured machine consumption and strict exit codes:
-- `0` — verified intact
-- `1` — silent tampering or invariant violation blocked
-- `2` — usage, config, or I/O error
+### Exit code contract
+
+| Command | `0` | `1` | `2` |
+| --- | --- | --- | --- |
+| Standard CLI (`data verify`, `seal`, `verify`, `diff audit`, `doctor`) | Verified intact | Tampering / invariant violation blocked | Usage, invalid config/manifest, unknown column, malformed CSV, or I/O error |
+| `hook claude-stop` (official Claude Code Stop protocol) | Allow Stop (clean or `stop_hook_active` loop guard) | — | Block Stop + feed violation summary on `stderr` back to Claude |
+
+Every standard command supports `--json` for structured machine parsing (including exit-2 error payloads).
 
 ---
 
-## What it catches
+## Deterministic vs Heuristic checks
 
-### 1. Direct before/after dataset check (`data verify`)
+`diffseal` clearly separates **cryptographic / structural guarantees** from **heuristic diff scanners**:
 
-Supports **JSONL, JSON arrays, CSV, and TSV** plus nested dot-paths (e.g. `messages.1.content`):
+### 1. Deterministic checks (zero guesswork)
 
-```bash
-diffseal data verify raw.jsonl out.jsonl \
-  --require id,messages.1.content \
-  --immutable id \
-  --min-len-ratio 0.85 \
-  --ignore-order \
-  --json
+- **Multi-format dataset verification (`data verify`)** across **JSONL, JSON arrays, CSV, and TSV** + nested dot-paths (`messages.1.content`). Ordered JSONL/CSV/TSV verification and sealing **stream in O(1) row memory**.
+  - `ROW_COUNT_MISMATCH`: exact count lock (or bounded by `--allow-row-delta N`).
+  - `COLUMNS_DROPPED`: catches removed top-level columns; misspelled `--require`/`--immutable`/`--key` columns fail loudly with `EXIT 2`.
+  - `SILENT_EMPTY_FIELD`: checks **all columns** (specifying `--immutable id` never disables empty checks on other columns!) and compares empty-count growth so valid row filtering never false-positives.
+  - `PLACEHOLDER_SUBSTITUTION`: catches newly introduced `[omitted]`, `[redacted]`, `<removed>`, `...`, `TODO` using multiset counts under filtering/shuffling so pre-existing values never false-positive.
+  - `SILENT_TRUNCATION`: catches per-row length collapse (`--min-len-ratio`), using sorted length distributions / `min_len` / `p10_len` so a shrinking row cannot be hidden by another row growing.
+  - `HASH_MISMATCH` & `ROW_LINKAGE_MISMATCH`: **type-preserving SHA-256** (`1 != "1"`, `True != "true"`, `None != ""`, `1 != 1.0`). Use `--key <col>` for primary-key alignment, uniqueness (`DUPLICATE_KEY`), and key-bound hashing, or `--ignore-order` with automatic joint-tuple hashing across all `--immutable` columns.
+- **Cryptographic seal manifests (`seal` / `verify`)**:
+  - Stores schema-validated `.diffseal/manifest.json` (empty `{}` or zero-target manifests are rejected with `EXIT 2`; existing / `--readonly` `0444` manifests refuse overwrite unless `--force` is passed).
+  - **`verify --staged`** reads exact blobs from the **Git staging index (`git show :<path>`)**, eliminating working-tree vs staged-commit mismatch!
+- **Protected-path enforcement (`diff audit --protect ...`)**:
+  - Runs with `git -c core.quotepath=false -M` (handles CJK/Unicode paths cleanly), checks **both** source and destination paths (catching deletions and `git mv` out of protected dirs), and inspects untracked files in protected dirs.
+
+### 2. Heuristic checks (signal-based diff scanner)
+
+- **`diff audit` test-weakening scanner** (enabled by default on test files; disable with `--no-test-scan`):
+  - `TEST_SKIP_INTRODUCED`: net newly added `@pytest.mark.skip`, `@pytest.mark.xfail`, `unittest.skip`, `it.skip(`, `xit(`, `t.Skip(`, `#[ignore]` (ignores comment-only lines and moving an existing skip decorator).
+  - `ASSERTIONS_REDUCED` & `ASSERTION_COMMENTED_OUT`: net decrease in `assert` / `expect(` / `assert_eq!` or newly commented-out assertions.
+  - `EXCEPTION_SWALLOWED`: single-line and **multiline** Python `except ...:\n    pass` / `...` and JS/TS `} catch (e) {\n}`.
+
+---
+
+## Configuration file (`.diffseal.json`)
+
+Drop an optional `.diffseal.json` in your repository root so you don't repeat flags (CLI flags override config values):
+
+```json
+{
+  "manifest": ".diffseal/manifest.json",
+  "protect": ["tests/", "eval/", "data/raw/"],
+  "key": "id",
+  "require": ["id", "wild_type_seq", "mutant_seq"],
+  "immutable": ["wild_type_seq"],
+  "min_len_ratio": 0.85
+}
 ```
-
-| Check | Violation Code | What it blocks |
-| --- | --- | --- |
-| Row count | `ROW_COUNT_MISMATCH` | Unexpected row drops or duplications (`--allow-row-delta N` to bound filtering) |
-| Schema columns | `COLUMNS_DROPPED` | Silently removed top-level keys/columns |
-| Empty fields | `SILENT_EMPTY_FIELD` | Newly emptied or `null` values in required/populated columns |
-| Placeholder redaction | `PLACEHOLDER_SUBSTITUTION` | Newly introduced `[omitted]`, `[redacted]`, `<removed>`, `...`, `TODO` (existing ones in raw data won't false-positive) |
-| Length collapse | `SILENT_TRUNCATION` | Non-empty values shrinking below `--min-len-ratio` |
-| Cryptographic lock | `HASH_MISMATCH` | Any byte change in `--immutable` columns (ordered or `--ignore-order` multiset SHA-256) |
-
-### 2. Seal before work, verify after work (`seal` / `verify`)
-
-```bash
-# Before handing a task to an agent
-diffseal seal data/sft.jsonl \
-  --require id,prompt,response \
-  --immutable id \
-  --protect tests/,eval/,data/raw/ \
-  --readonly
-
-# After the agent finishes
-diffseal verify --git-diff
-```
-
-Stores SHA-256 digests, column stats, and protected file hashes in `.diffseal/manifest.json` (`0444` with `--readonly`).
-
-### 3. Git diff & test-weakening audit (`diff audit`)
-
-```bash
-diffseal diff audit --staged --protect "tests/,eval/,data/raw/,.github/workflows/"
-```
-
-Catches:
-- `PROTECTED_PATH_TOUCHED` — unauthorized edits to locked directories/globs
-- `TEST_SKIP_INTRODUCED` — newly added `@pytest.mark.skip`, `@pytest.mark.xfail`, `unittest.skip`, `it.skip(`, `xit(`, `t.Skip(`, `#[ignore]`
-- `ASSERTIONS_REDUCED` — net decrease in `assert` / `expect(` / `assert_eq!` lines inside test files
-- `ASSERTION_COMMENTED_OUT` — newly commented-out assertions
-- `EXCEPTION_SWALLOWED` — newly introduced bare `except: pass` or empty `catch {}`
 
 ---
 
 ## Hooks (Git · Claude Code · AGENTS.md)
 
 ```bash
-# Install conflict-safe Git pre-commit hook (preview first)
+# 1. Fail-closed Git pre-commit hook (audits staged diff + verifies staged manifest blobs!)
+#    Fails closed (EXIT 1) if CLI is missing unless DIFFSEAL_ALLOW_MISSING=1
 diffseal hook install --target git --dry-run
 diffseal hook install --target git --backup
 
-# Print ready-to-paste Claude Code Stop hook (.claude/settings.json)
+# 2. Official Claude Code Stop hook (.claude/settings.json)
+#    Audits worktree + staged diff + untracked protected files + manifest
+#    Blocks Stop via exit code 2 + stderr (or --json-decision) and honors stop_hook_active
 diffseal hook print --target claude
 
-# Print 3 hard verification rules for AGENTS.md / CLAUDE.md / GEMINI.md
+# 3. Hard verification rules for AGENTS.md / CLAUDE.md / GEMINI.md
 diffseal hook print --target agents-md
+
+# 4. Verify environment, manifest schema, core.hooksPath, executable hook bit, and Claude settings
+diffseal doctor
 ```
 
 ---
 
-## Running tests
+## Reproducible benchmark
+
+Measured on Apple Silicon macOS (Python 3.15, 20,000-row JSONL, 3 columns, zero external dependencies):
+
+| Operation | Rows | Core Runtime | Wall Time | Peak Python Heap RAM |
+| --- | ---: | ---: | ---: | ---: |
+| `seal` (streaming) | 20,000 | `97.0 ms` | `145.3 ms` | **`259.5 KiB`** |
+| `verify --manifest` | 20,000 | `101.1 ms` | `160.4 ms` | streaming |
+| `data verify` (streaming ordered) | 20,000 | `134.1 ms` | `179.7 ms` | **`295.7 KiB`** |
+| `data verify --key id` (key-aligned) | 20,000 | `139.2 ms` | `188.3 ms` | indexed |
+
+Reproduce locally:
 
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -156,8 +167,9 @@ bash tests/test_install.sh
 
 ## Boundaries
 
-- `diffseal` checks deterministic structural invariants, SHA-256 hashes, protected file paths, and diff-level test-weakening patterns. It does **not** evaluate subjective prose or semantic correctness inside unlocked mutable columns.
-- Because an agent with full shell privileges in the same workspace could theoretically `chmod +w` local files, run `diffseal verify` and `diffseal diff audit` in an external check step (CI, git pre-commit, or user-controlled hook) for strongest assurance. See [SECURITY.md](SECURITY.md).
+- **Structural & cryptographic, not semantic**: `diffseal` guarantees unlocked mutable columns weren't emptied, truncated, or swapped, but does not judge subjective prose quality or subtle logic bugs inside allowed code edits.
+- **Heuristic diff scanner**: `diff audit`'s test-weakening checks operate on unified diffs without a full multi-language AST parser; unusual formatting or semantically tautological rewrites (`assert True`) should be caught by pairing `diffseal` with real CI and coverage gates.
+- **Not an OS sandbox**: an agent with unrestricted shell write permissions in the same workspace could modify local hooks or files unless `diffseal verify` and `diffseal diff audit` also run in an external CI or user-controlled hook. See [SECURITY.md](SECURITY.md).
 
 ## License
 
