@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diffseal"
+version = "1.0.0"
+description = "Zero-dependency deterministic guardrails that catch silent AI-agent data stripping, truncation, protected-path edits, and test weakening."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Aviatorxx" }]
+keywords = ["ai-agents", "claude-code", "codex", "guardrails", "data-integrity", "git-hooks", "agent-skills"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.scripts]
+diffseal = "diffseal:main"
+
+[project.urls]
+Homepage = "https://github.com/Aviatorxx/diffseal"
+Repository = "https://github.com/Aviatorxx/diffseal"
+Issues = "https://github.com/Aviatorxx/diffseal/issues"
+
+[tool.setuptools]
+package-dir = { "" = "skills/diffseal/scripts" }
+py-modules = ["diffseal"]
