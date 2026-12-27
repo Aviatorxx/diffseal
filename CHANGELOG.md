@@ -2,6 +2,22 @@
 
 All notable changes to `diffseal` are documented in this file.
 
+## [1.3.0] - 2026-12-27
+
+### Fixed (P0 Reliability & Cross-Entrypoint Parity)
+- **Keyed manifest single-row field deletion parity**: `compute_dataset_seal` now finalizes per-key `empty` lists against the complete column universe (`keys_set | known_cols | explicit_cols`), closing the gap where deleting an unrequired column on one row (while other rows retained it) passed `verify --manifest`, `git commit`, and `hook claude-stop` while `data verify --key` blocked it.
+- **Dynamic runtime hook configuration & protect merging**: `hook install --target git` and `hook print --target claude` no longer hardcode default `--protect` / `--manifest` flags when not explicitly passed; `resolve_protect_patterns` dynamically merges `.diffseal.json`, explicit CLI `--protect`, and manifest `protected_globs` across `hook pre-commit`, `hook claude-stop`, and `verify --git-diff`.
+
+### Fixed (P1 Accuracy, Schema Versioning & Documentation)
+- **Zero-false-positive bounded length histogram (`schema_version: 3`)**: replaced raw cumulative bucket comparisons (which false-positived on `128 → 127` chars at `min_len_ratio=0.85`) with fine-grained ~1.12× bounded buckets (`len_hist`) checked via an exact ratio-margin inequality `cum_act(b) <= cum_exp(b_max(U_b / min_len_ratio)) + extra`, and applied the same sound check to legacy v1.2.0 32-bucket manifests.
+- **Removed arbitrary 12-char `--min-len-ratio` blind spot**: `--min-len-ratio` now enforces length ratios uniformly for all non-empty values ($\ge 1$ char), catching short-text truncation (`11 → 1` at `0.85`) across all modes.
+- **Unkeyed `--allow-row-delta > 0` + `--immutable` manifest parity**: `schema_version: 3` stores compact 24-hex per-row immutable tuple hashes (`immutable_row_hashes`) when `allow_row_delta > 0` and `--immutable` is set without `--key`, matching `data verify` ordered subsequence and `--ignore-order` multiset subset semantics identically.
+- **Deep manifest schema validation & v1/v2/v3 migration**: bumped new seals to `schema_version: 3`; strictly validates `keyed_rows` count, `disp`/`empty`/`ph`/`lens`/`imm` fields (eliminating `KeyError` and stripped-`lens` truncation bypasses), `len_hist` bucket sums, and `immutable_row_hashes`; cleanly detects and verifies legacy `v1.0.0` (schema v1), `v1.1.0` keyed (schema v2 without `keyed_rows`), and `v1.2.0` (schema v2) manifests with explicit migration warnings.
+- **Documentation & benchmark audit**: removed stale `p10_len` references, clarified exact `O(columns)` vs `O(rows)` memory complexity and histogram quantization boundaries, and replaced the partial benchmark snippet with a full 7-row reproducible benchmark covering runtime and `tracemalloc` peak heap.
+
+### Added
+- **Cross-entrypoint Differential Testing suite (`test_37`)**: 18 policy × mutation scenarios automatically verified across all 5 entrypoints (`data verify`, `verify --manifest`, `verify --staged`, real `git commit`, and `hook claude-stop`) for 100% unanimous PASS/BLOCK agreement (37 total tests).
+
 ## [1.2.0] - 2026-12-27
 
 ### Fixed (P0 Reliability & Cross-Entrypoint Unification)

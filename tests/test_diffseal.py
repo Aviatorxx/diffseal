@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive regression, edge-case, and real Git integration test suite for diffseal v1.1.0."""
+"""Comprehensive regression, edge-case, differential, and real Git integration test suite for diffseal v1.3.0."""
 import csv
 import json
 import os
@@ -847,12 +847,435 @@ diff --git a/tests/app.test.js b/tests/app.test.js
         self.assertEqual(emp["count"], 500)
         self.assertEqual(len(emp["sample_rows"]), 5)  # capped at MAX_SAMPLE_ITEMS!
 
-        # Seal with --min-len-ratio stores fixed 32-bucket len_hist (never all 500 raw lengths!)
+        # Seal with --min-len-ratio stores bounded sparse len_hist (never all 500 raw lengths!)
         run_cli("seal", "raw500.jsonl", "--min-len-ratio", "0.85", cwd=self.dir)
         m = json.loads((self.dir / ".diffseal" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m["schema_version"], 3)
         hist = m["datasets"]["raw500.jsonl"]["columns"]["seq"]["len_hist"]
-        self.assertEqual(len(hist), 32)
-        self.assertEqual(sum(hist), 500)
+        self.assertIsInstance(hist, dict)
+        self.assertLessEqual(len(hist), 130)
+        self.assertEqual(sum(hist.values()), 500)
+
+
+class TestV130ReliabilityAndDifferentialParity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        m = self.dir / ".diffseal" / "manifest.json"
+        if m.exists():
+            m.chmod(0o644)
+        self.tmp.cleanup()
+
+    def write_jsonl(self, name, rows):
+        p = self.dir / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        return p
+
+    def make_hook_env(self):
+        bin_dir = self.dir / "_bin"
+        bin_dir.mkdir(exist_ok=True)
+        wrapper = bin_dir / "diffseal"
+        wrapper.write_text(f"#!/usr/bin/env sh\nexec {sys.executable} {CLI} \"$@\"\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        return {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+    def test_31_p0_1_keyed_single_row_field_deletion_across_all_entrypoints(self):
+        """P0-1: Deleting unrequired `text` from row 1 while keeping row 2 must block across ALL 5 entrypoints."""
+        git(self.dir, "init", "-b", "main")
+        raw_rows = [
+            {"id": "1", "text": "alpha_content"},
+            {"id": "2", "text": "beta_content"},
+        ]
+        raw = self.write_jsonl("raw.jsonl", raw_rows)
+        ds = self.write_jsonl("data/sft.jsonl", raw_rows)
+        git(self.dir, "add", "data/sft.jsonl")
+        git(self.dir, "commit", "-m", "init")
+
+        hook_env = self.make_hook_env()
+        self.assertEqual(run_cli("seal", "data/sft.jsonl", "--key", "id", cwd=self.dir).returncode, 0)
+        self.assertEqual(run_cli("hook", "install", "--target", "git", "--repo", str(self.dir), cwd=self.dir).returncode, 0)
+
+        # Delete `text` from row 1 only (row 2 still has `text`, so column is NOT globally dropped!)
+        mut_rows = [{"id": "1"}, {"id": "2", "text": "beta_content"}]
+        self.write_jsonl("data/sft.jsonl", mut_rows)
+        git(self.dir, "add", "data/sft.jsonl")
+
+        r_dv = run_cli("data", "verify", str(raw), str(ds), "--key", "id", "--json", cwd=self.dir)
+        r_mf = run_cli("verify", "--json", cwd=self.dir)
+        r_st = run_cli("verify", "--staged", "--json", cwd=self.dir)
+        r_gc = git(self.dir, "commit", "-m", "delete text on row 1", env=hook_env)
+        r_cs = run_cli("hook", "claude-stop", cwd=self.dir, stdin_text='{"stop_hook_active": false}')
+
+        self.assertEqual(r_dv.returncode, 1, r_dv.stdout)
+        self.assertEqual(r_mf.returncode, 1, r_mf.stdout)
+        self.assertEqual(r_st.returncode, 1, r_st.stdout)
+        self.assertNotEqual(r_gc.returncode, 0, "git commit missed single-row field deletion!")
+        self.assertEqual(r_cs.returncode, 2, "claude-stop missed single-row field deletion!")
+
+        for label, r in (("data verify", r_dv), ("manifest", r_mf), ("staged", r_st)):
+            codes = {v["code"] for v in json.loads(r.stdout)["violations"]}
+            self.assertIn("SILENT_EMPTY_FIELD", codes, f"{label} missing SILENT_EMPTY_FIELD: {r.stdout}")
+
+        # Verify optional field already absent in raw row 1 produces ZERO false positive when kept absent,
+        # while deleting it from row 2 (where it existed) IS caught!
+        opt_raw = [{"id": "1", "text": "a"}, {"id": "2", "text": "b", "note": "present"}]
+        self.write_jsonl("opt.jsonl", opt_raw)
+        self.assertEqual(run_cli("seal", "opt.jsonl", "--key", "id", "--manifest", "m_opt.json", cwd=self.dir).returncode, 0)
+        self.assertEqual(run_cli("verify", "--manifest", "m_opt.json", "--json", cwd=self.dir).returncode, 0)
+
+        self.write_jsonl("opt.jsonl", [{"id": "1", "text": "a"}, {"id": "2", "text": "b"}])
+        r_opt_bad = run_cli("verify", "--manifest", "m_opt.json", "--json", cwd=self.dir)
+        self.assertEqual(r_opt_bad.returncode, 1, r_opt_bad.stdout)
+        self.assertIn("SILENT_EMPTY_FIELD", {v["code"] for v in json.loads(r_opt_bad.stdout)["violations"]})
+
+    def test_32_p0_2_git_hook_dynamically_picks_up_updated_config_and_merges_protect(self):
+        """P0-2: Installing Git hook BEFORE updating .diffseal.json must still block new protected dir at commit time."""
+        git(self.dir, "init", "-b", "main")
+        (self.dir / "configs").mkdir()
+        (self.dir / "configs" / "prod.yaml").write_text("env: prod\n", encoding="utf-8")
+        (self.dir / "secrets").mkdir()
+        (self.dir / "secrets" / "keys.txt").write_text("k=1\n", encoding="utf-8")
+        (self.dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+        git(self.dir, "add", "-A")
+        git(self.dir, "commit", "-m", "init")
+
+        hook_env = self.make_hook_env()
+        # 1. Install Git hook BEFORE .diffseal.json exists
+        r_hi = run_cli("hook", "install", "--target", "git", "--repo", str(self.dir), cwd=self.dir)
+        self.assertEqual(r_hi.returncode, 0, r_hi.stderr)
+        hook_txt = (self.dir / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8")
+        self.assertNotIn("--protect", hook_txt)  # Must NOT hardcode default --protect!
+
+        # 2. Later add .diffseal.json protecting `configs/`
+        (self.dir / ".diffseal.json").write_text(json.dumps({"protect": ["tests/", "configs/"]}), encoding="utf-8")
+        (self.dir / "configs" / "prod.yaml").write_text("env: hacked\n", encoding="utf-8")
+        git(self.dir, "add", "configs/prod.yaml")
+
+        r_gc = git(self.dir, "commit", "-m", "edit configs after config update", env=hook_env)
+        self.assertNotEqual(r_gc.returncode, 0, "git commit ignored updated .diffseal.json protect!")
+        self.assertIn("PROTECTED_PATH_TOUCHED", r_gc.stdout + r_gc.stderr)
+
+        r_cs = run_cli("hook", "claude-stop", cwd=self.dir, stdin_text='{"stop_hook_active": false}')
+        self.assertEqual(r_cs.returncode, 2, r_cs.stderr)
+        self.assertIn("PROTECTED_PATH_TOUCHED", r_cs.stderr)
+
+        # 3. Even if hook was installed WITH explicit --protect "tests/", runtime .diffseal.json ("configs/")
+        #    AND manifest protected_globs ("secrets/") MUST BOTH be merged and enforced!
+        self.assertEqual(
+            run_cli("hook", "install", "--target", "git", "--repo", str(self.dir), "--protect", "tests/", cwd=self.dir).returncode,
+            0,
+        )
+        self.assertEqual(run_cli("seal", "--protect", "secrets/", cwd=self.dir).returncode, 0)
+        r_gc2 = git(self.dir, "commit", "-m", "still blocked by merged config", env=hook_env)
+        self.assertNotEqual(r_gc2.returncode, 0, "explicit --protect in hook overwrote .diffseal.json!")
+        self.assertIn("PROTECTED_PATH_TOUCHED", r_gc2.stdout + r_gc2.stderr)
+
+    def test_33_p1_1_length_histogram_128_to_127_no_false_positive_and_real_truncation_caught(self):
+        """P1-1: 128 -> 127 chars at min_len_ratio=0.85 (99.2%) MUST PASS; real collapse MUST FAIL."""
+        raw_128 = [{"id": "1", "text": "a" * 128}, {"id": "2", "text": "b" * 100}]
+        ok_127 = [{"id": "1", "text": "a" * 127}, {"id": "2", "text": "b" * 85}]  # 127/128=99.2%, 85/100=85.0%
+        raw_p = self.write_jsonl("raw128.jsonl", raw_128)
+        work_p = self.write_jsonl("work128.jsonl", raw_128)
+
+        # Unkeyed schema v3 seal
+        self.assertEqual(run_cli("seal", "work128.jsonl", "--min-len-ratio", "0.85", "--manifest", "m_u.json", cwd=self.dir).returncode, 0)
+        # Keyed schema v3 seal
+        self.assertEqual(run_cli("seal", "work128.jsonl", "--key", "id", "--min-len-ratio", "0.85", "--manifest", "m_k.json", cwd=self.dir).returncode, 0)
+
+        self.write_jsonl("work128.jsonl", ok_127)
+        for cmd in (
+            ["data", "verify", str(raw_p), str(work_p), "--min-len-ratio", "0.85", "--json"],
+            ["data", "verify", str(raw_p), str(work_p), "--key", "id", "--min-len-ratio", "0.85", "--json"],
+            ["verify", "--manifest", "m_u.json", "--json"],
+            ["verify", "--manifest", "m_k.json", "--json"],
+        ):
+            r = run_cli(*cmd, cwd=self.dir)
+            self.assertEqual(r.returncode, 0, f"False positive on 128->127 / 100->85 for {cmd}: {r.stdout}")
+
+        # Legacy v1.2.0 schema v2 32-bucket histogram MUST also not false-positive on 128 -> 127!
+        v2_hist = [0] * 32
+        v2_hist[6] = 1  # 128 -> bit_length 8 -> bucket 6
+        v2_hist[5] = 1  # 100 -> bit_length 7 -> bucket 5
+        v2_manifest = {
+            "schema_version": 2,
+            "tool": "diffseal",
+            "tool_version": "1.2.0",
+            "datasets": {
+                "work128.jsonl": {
+                    "format": "jsonl",
+                    "row_count": 2,
+                    "keys": ["id", "text"],
+                    "require": [],
+                    "immutable": [],
+                    "key": None,
+                    "ignore_order": False,
+                    "min_len_ratio": 0.85,
+                    "allow_row_delta": 0,
+                    "columns": {
+                        "id": {"non_empty": 2, "total_chars": 2, "min_len": 1, "placeholder_counts": {}},
+                        "text": {"non_empty": 2, "total_chars": 228, "min_len": 100, "placeholder_counts": {}, "len_hist": v2_hist},
+                    },
+                }
+            },
+            "protected_globs": [],
+            "protected_files": {},
+        }
+        v2_p = self.dir / "m_v2_128.json"
+        v2_p.write_text(json.dumps(v2_manifest), encoding="utf-8")
+        r_v2_ok = run_cli("verify", "--manifest", str(v2_p), "--json", cwd=self.dir)
+        self.assertEqual(r_v2_ok.returncode, 0, f"v2 legacy hist false-positived on 128->127: {r_v2_ok.stdout}")
+
+    def test_34_p1_2_short_text_truncation_11_to_1_caught_everywhere(self):
+        """P1-2: 11 -> 1 chars with --min-len-ratio 0.85 MUST be caught; 11 -> 10 (90.9%) MUST pass."""
+        raw_rows = [{"id": "1", "text": "hello world"}, {"id": "2", "text": "second text"}]
+        raw_p = self.write_jsonl("raw_short.jsonl", raw_rows)
+        work_p = self.write_jsonl("work_short.jsonl", raw_rows)
+
+        self.assertEqual(run_cli("seal", "work_short.jsonl", "--key", "id", "--min-len-ratio", "0.85", "--manifest", "mk.json", cwd=self.dir).returncode, 0)
+        self.assertEqual(run_cli("seal", "work_short.jsonl", "--min-len-ratio", "0.85", "--manifest", "mu.json", cwd=self.dir).returncode, 0)
+
+        # 11 -> 10 (90.9% >= 85%) passes
+        self.write_jsonl("work_short.jsonl", [{"id": "1", "text": "hello worl"}, {"id": "2", "text": "second text"}])
+        for cmd in (
+            ["data", "verify", str(raw_p), str(work_p), "--min-len-ratio", "0.85", "--json"],
+            ["data", "verify", str(raw_p), str(work_p), "--key", "id", "--min-len-ratio", "0.85", "--json"],
+            ["data", "verify", str(raw_p), str(work_p), "--ignore-order", "--min-len-ratio", "0.85", "--json"],
+            ["verify", "--manifest", "mk.json", "--json"],
+            ["verify", "--manifest", "mu.json", "--json"],
+        ):
+            r = run_cli(*cmd, cwd=self.dir)
+            self.assertEqual(r.returncode, 0, f"Unexpected failure on 11->10 for {cmd}: {r.stdout}")
+
+        # 11 -> 1 (9.1% < 85%) MUST FAIL everywhere!
+        self.write_jsonl("work_short.jsonl", [{"id": "1", "text": "h"}, {"id": "2", "text": "second text"}])
+        for cmd in (
+            ["data", "verify", str(raw_p), str(work_p), "--min-len-ratio", "0.85", "--json"],
+            ["data", "verify", str(raw_p), str(work_p), "--key", "id", "--min-len-ratio", "0.85", "--json"],
+            ["data", "verify", str(raw_p), str(work_p), "--ignore-order", "--min-len-ratio", "0.85", "--json"],
+            ["verify", "--manifest", "mk.json", "--json"],
+            ["verify", "--manifest", "mu.json", "--json"],
+        ):
+            r = run_cli(*cmd, cwd=self.dir)
+            self.assertEqual(r.returncode, 1, f"Missed 11->1 truncation for {cmd}: {r.stdout}")
+            self.assertIn("SILENT_TRUNCATION", {v["code"] for v in json.loads(r.stdout)["violations"]})
+
+    def test_35_p1_3_unkeyed_allow_row_delta_immutable_parity_in_manifest(self):
+        """P1-3: Unkeyed --allow-row-delta 1 + --immutable must match between data verify and manifest verify."""
+        rows = [{"id": f"k{i}", "seq": f"SEQ_{i:04d}"} for i in range(5)]
+        raw_p = self.write_jsonl("raw.jsonl", rows)
+        work_p = self.write_jsonl("work.jsonl", rows)
+
+        for mode_name, extra in (("ordered", []), ("unordered", ["--ignore-order"])):
+            mp = f"m_{mode_name}.json"
+            self.write_jsonl("work.jsonl", rows)
+            self.assertEqual(
+                run_cli("seal", "work.jsonl", "--immutable", "seq", "--allow-row-delta", "1", *extra, "--manifest", mp, cwd=self.dir).returncode,
+                0,
+            )
+
+            # A. Legitimate 1-row deletion -> PASS in both data verify & manifest verify
+            self.write_jsonl("work.jsonl", [rows[0], rows[2], rows[3], rows[4]])
+            r_dv_ok = run_cli("data", "verify", str(raw_p), str(work_p), "--immutable", "seq", "--allow-row-delta", "1", *extra, "--json", cwd=self.dir)
+            r_mf_ok = run_cli("verify", "--manifest", mp, "--json", cwd=self.dir)
+            self.assertEqual(r_dv_ok.returncode, 0, f"{mode_name} data verify: {r_dv_ok.stdout}")
+            self.assertEqual(r_mf_ok.returncode, 0, f"{mode_name} manifest verify: {r_mf_ok.stdout}")
+
+            # B. Delete 1 row + mutate retained row -> FAIL (HASH_MISMATCH) in both!
+            self.write_jsonl("work.jsonl", [rows[0], {"id": "k2", "seq": "TAMPERED"}, rows[3], rows[4]])
+            r_dv_bad = run_cli("data", "verify", str(raw_p), str(work_p), "--immutable", "seq", "--allow-row-delta", "1", *extra, "--json", cwd=self.dir)
+            r_mf_bad = run_cli("verify", "--manifest", mp, "--json", cwd=self.dir)
+            self.assertEqual(r_dv_bad.returncode, 1, f"{mode_name} data verify missed tamper")
+            self.assertEqual(r_mf_bad.returncode, 1, f"{mode_name} manifest verify missed tamper")
+            self.assertIn("HASH_MISMATCH", {v["code"] for v in json.loads(r_mf_bad.stdout)["violations"]})
+
+            # C. Add 1 brand-new row within delta -> FAIL (HASH_MISMATCH) in both!
+            self.write_jsonl("work.jsonl", [*rows, {"id": "k9", "seq": "INVENTED"}])
+            r_dv_add = run_cli("data", "verify", str(raw_p), str(work_p), "--immutable", "seq", "--allow-row-delta", "1", *extra, "--json", cwd=self.dir)
+            r_mf_add = run_cli("verify", "--manifest", mp, "--json", cwd=self.dir)
+            self.assertEqual(r_dv_add.returncode, 1)
+            self.assertEqual(r_mf_add.returncode, 1)
+
+    def test_36_p1_4_deep_manifest_schema_validation_and_v110_v2_compat(self):
+        """P1-4: Missing lens/imm/empty/len_hist/immutable_row_hashes exit 2 (no KeyError/bypass); v1.1.0 keyed v2 migrates cleanly."""
+        rows = [{"id": "1", "seq": "MKTVRQERLKSIVR"}, {"id": "2", "seq": "GSHMGSPEFMKVLW"}]
+        self.write_jsonl("sft.jsonl", rows)
+        self.assertEqual(
+            run_cli("seal", "sft.jsonl", "--key", "id", "--immutable", "seq", "--min-len-ratio", "0.85", cwd=self.dir).returncode,
+            0,
+        )
+        mp = self.dir / ".diffseal" / "manifest.json"
+        base_m = json.loads(mp.read_text(encoding="utf-8"))
+        first_kid = next(iter(base_m["datasets"]["sft.jsonl"]["keyed_rows"]))
+
+        # 1. Strip `lens` from a keyed row -> MUST fail with EXIT 2 (never silently skip truncation!)
+        m1 = json.loads(json.dumps(base_m))
+        m1["datasets"]["sft.jsonl"]["keyed_rows"][first_kid]["lens"] = {}
+        (self.dir / "bad_lens.json").write_text(json.dumps(m1), encoding="utf-8")
+        r1 = run_cli("verify", "--manifest", "bad_lens.json", "--json", cwd=self.dir)
+        self.assertEqual(r1.returncode, 2, r1.stdout)
+
+        # 2. Delete `imm` from a keyed row -> MUST fail with EXIT 2 (never crash with raw KeyError!)
+        m2 = json.loads(json.dumps(base_m))
+        del m2["datasets"]["sft.jsonl"]["keyed_rows"][first_kid]["imm"]
+        (self.dir / "bad_imm.json").write_text(json.dumps(m2), encoding="utf-8")
+        r2 = run_cli("verify", "--manifest", "bad_imm.json", "--json", cwd=self.dir)
+        self.assertEqual(r2.returncode, 2, r2.stdout)
+        self.assertFalse(json.loads(r2.stdout)["ok"])
+
+        # 3. Drop one entry from keyed_rows so len(keyed_rows) != row_count -> EXIT 2
+        m3 = json.loads(json.dumps(base_m))
+        del m3["datasets"]["sft.jsonl"]["keyed_rows"][first_kid]
+        (self.dir / "bad_cnt.json").write_text(json.dumps(m3), encoding="utf-8")
+        r3 = run_cli("verify", "--manifest", "bad_cnt.json", "--json", cwd=self.dir)
+        self.assertEqual(r3.returncode, 2, r3.stdout)
+
+        # 4. Tamper len_hist sum in unkeyed v3 manifest -> EXIT 2
+        self.assertEqual(run_cli("seal", "sft.jsonl", "--min-len-ratio", "0.85", "--manifest", "u3.json", cwd=self.dir).returncode, 0)
+        u3 = json.loads((self.dir / "u3.json").read_text(encoding="utf-8"))
+        u3["datasets"]["sft.jsonl"]["columns"]["seq"]["len_hist"] = {"0": 1}
+        (self.dir / "u3_bad.json").write_text(json.dumps(u3), encoding="utf-8")
+        self.assertEqual(run_cli("verify", "--manifest", "u3_bad.json", "--json", cwd=self.dir).returncode, 2)
+
+        # 5. Legacy v1.1.0 schema v2 keyed manifest (key_hash_unordered + joint_sha256_unordered, no keyed_rows)
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "diffseal" / "scripts"))
+        import diffseal as ds_mod
+        v110_seal = ds_mod.compute_dataset_seal(
+            iter(rows),
+            require_cols=["id", "seq"],
+            immutable_cols=["seq"],
+            key_col="id",
+            ignore_order=False,
+            min_len_ratio=0.0,
+            source_name="sft.jsonl",
+            legacy_v110_keyed=True,
+        )
+        v110_manifest = {
+            "schema_version": 2,
+            "tool": "diffseal",
+            "tool_version": "1.1.0",
+            "datasets": {
+                "sft.jsonl": {
+                    "format": "jsonl",
+                    "require": ["id", "seq"],
+                    "immutable": ["seq"],
+                    "key": "id",
+                    "ignore_order": False,
+                    "min_len_ratio": 0.0,
+                    "allow_row_delta": 0,
+                    **v110_seal,
+                }
+            },
+            "protected_globs": [],
+            "protected_files": {},
+        }
+        (self.dir / "v110_keyed.json").write_text(json.dumps(v110_manifest), encoding="utf-8")
+        r_v110_ok = run_cli("verify", "--manifest", "v110_keyed.json", "--json", cwd=self.dir)
+        self.assertEqual(r_v110_ok.returncode, 0, r_v110_ok.stdout)
+        v110_data = json.loads(r_v110_ok.stdout)
+        self.assertTrue(any("v1.1.0" in w for w in v110_data.get("warnings", [])))
+
+        # Mutating seq under v1.1.0 keyed manifest MUST still fail!
+        self.write_jsonl("sft.jsonl", [{"id": "1", "seq": "TAMPERED"}, {"id": "2", "seq": "GSHMGSPEFMKVLW"}])
+        r_v110_bad = run_cli("verify", "--manifest", "v110_keyed.json", "--json", cwd=self.dir)
+        self.assertEqual(r_v110_bad.returncode, 1, r_v110_bad.stdout)
+
+    def test_37_differential_testing_matrix_across_all_5_entrypoints(self):
+        """
+        Differential Testing: For identical policy + dataset mutation, assert 100% unanimous PASS/BLOCK
+        decision across ALL 5 entrypoints:
+          1) data verify
+          2) verify --manifest (worktree)
+          3) verify --manifest --staged
+          4) real `git commit` (pre-commit hook)
+          5) `hook claude-stop` (official Stop hook: 0=allow, 2=block)
+        """
+        base_rows = [
+            {"id": "r0", "seq": "MKTVRQERLKSIVR_000", "text": "hello world", "score": 1},
+            {"id": "r1", "seq": "GSHMGSPEFMKVLW_001", "text": "a" * 128, "score": 2},
+            {"id": "r2", "seq": "MKLVRLLLVVLVLA_002", "text": "b" * 200, "score": 3},
+            {"id": "r3", "seq": "MALWMRLLPLLALL_003", "text": "c" * 200, "score": 4},
+        ]
+        scenarios = [
+            # (name, policy_args, mutated_rows, expected_ok)
+            ("keyed_clean", ["--key", "id", "--immutable", "seq", "--min-len-ratio", "0.85"], base_rows, True),
+            ("keyed_shuffle_clean", ["--key", "id", "--immutable", "seq", "--min-len-ratio", "0.85"], list(reversed(base_rows)), True),
+            ("keyed_single_row_field_deleted", ["--key", "id"], [{k: v for k, v in base_rows[0].items() if k != "text"}, *base_rows[1:]], False),
+            ("keyed_single_row_null_text", ["--key", "id"], [{**base_rows[0], "text": None}, *base_rows[1:]], False),
+            ("keyed_type_coercion_int_to_str", ["--key", "id", "--immutable", "score"], [{**base_rows[0], "score": "1"}, *base_rows[1:]], False),
+            ("keyed_placeholder_redacted", ["--key", "id"], [{**base_rows[0], "text": "[redacted]"}, *base_rows[1:]], False),
+            ("keyed_cross_row_swap", ["--key", "id", "--immutable", "seq"], [{**base_rows[0], "seq": base_rows[1]["seq"]}, {**base_rows[1], "seq": base_rows[0]["seq"]}, base_rows[2], base_rows[3]], False),
+            ("keyed_short_text_11_to_1", ["--key", "id", "--min-len-ratio", "0.85"], [{**base_rows[0], "text": "h"}, *base_rows[1:]], False),
+            ("keyed_legal_128_to_127", ["--key", "id", "--min-len-ratio", "0.85"], [base_rows[0], {**base_rows[1], "text": "a" * 127}, base_rows[2], base_rows[3]], True),
+            ("unkeyed_legal_128_to_127", ["--min-len-ratio", "0.85"], [base_rows[0], {**base_rows[1], "text": "a" * 127}, base_rows[2], base_rows[3]], True),
+            ("unkeyed_short_text_11_to_1", ["--min-len-ratio", "0.85"], [{**base_rows[0], "text": "h"}, *base_rows[1:]], False),
+            ("unkeyed_masked_trunc_200_to_20_and_380", ["--min-len-ratio", "0.85"], [base_rows[0], base_rows[1], {**base_rows[2], "text": "b" * 20}, {**base_rows[3], "text": "c" * 380}], False),
+            ("keyed_delta1_valid_delete", ["--key", "id", "--immutable", "seq", "--allow-row-delta", "1"], base_rows[1:], True),
+            ("keyed_delta1_replace_all_keys", ["--key", "id", "--immutable", "seq", "--allow-row-delta", "1"], [{**r, "id": f"new_{i}"} for i, r in enumerate(base_rows)], False),
+            ("unkeyed_ordered_delta1_valid_delete", ["--immutable", "seq", "--allow-row-delta", "1"], base_rows[1:], True),
+            ("unkeyed_ordered_delta1_mutate_retained", ["--immutable", "seq", "--allow-row-delta", "1"], [{**base_rows[1], "seq": "TAMPERED"}, base_rows[2], base_rows[3]], False),
+            ("unkeyed_unordered_delta1_valid_delete", ["--ignore-order", "--immutable", "seq", "--allow-row-delta", "1"], [base_rows[3], base_rows[1], base_rows[0]], True),
+            ("unkeyed_unordered_delta1_mutate_retained", ["--ignore-order", "--immutable", "seq", "--allow-row-delta", "1"], [base_rows[3], {**base_rows[1], "seq": "TAMPERED"}, base_rows[0]], False),
+        ]
+
+        for idx, (name, policy, mut_rows, expected_ok) in enumerate(scenarios):
+            with self.subTest(scenario=name):
+                repo = self.dir / f"diff_repo_{idx}"
+                repo.mkdir()
+                git(repo, "init", "-b", "main")
+                raw_p = repo / "raw_ref.jsonl"
+                ds_p = repo / "data" / "sft.jsonl"
+                ds_p.parent.mkdir(parents=True)
+                raw_txt = "\n".join(json.dumps(r, ensure_ascii=False) for r in base_rows) + "\n"
+                raw_p.write_text(raw_txt, encoding="utf-8")
+                ds_p.write_text(raw_txt, encoding="utf-8")
+                (repo / ".gitignore").write_text("raw_ref.jsonl\n.diffseal/\n", encoding="utf-8")
+                git(repo, "add", "-A")
+                git(repo, "commit", "-m", "init")
+
+                r_seal = run_cli("seal", "data/sft.jsonl", *policy, cwd=repo)
+                self.assertEqual(r_seal.returncode, 0, f"[{name}] seal failed: {r_seal.stderr}")
+                self.assertEqual(run_cli("hook", "install", "--target", "git", "--repo", str(repo), cwd=repo).returncode, 0)
+                hook_env = self.make_hook_env()
+
+                # Apply mutation + stage it (touch bump.txt so git commit always runs pre-commit even if dataset identical)
+                mut_txt = "\n".join(json.dumps(r, ensure_ascii=False) for r in mut_rows) + "\n"
+                ds_p.write_text(mut_txt, encoding="utf-8")
+                (repo / "bump.txt").write_text(f"{name}\n", encoding="utf-8")
+                git(repo, "add", "data/sft.jsonl", "bump.txt")
+
+                # 1. data verify
+                r_dv = run_cli("data", "verify", str(raw_p), str(ds_p), *policy, "--json", cwd=repo)
+                ok_dv = (r_dv.returncode == 0)
+                # 2. verify --manifest (worktree)
+                r_mf = run_cli("verify", "--json", cwd=repo)
+                ok_mf = (r_mf.returncode == 0)
+                # 3. verify --manifest --staged
+                r_st = run_cli("verify", "--staged", "--json", cwd=repo)
+                ok_st = (r_st.returncode == 0)
+                # 4. claude-stop (before commit, while staged+worktree reflect mutation)
+                r_cs = run_cli("hook", "claude-stop", cwd=repo, stdin_text='{"stop_hook_active": false}')
+                ok_cs = (r_cs.returncode == 0)
+                self.assertIn(r_cs.returncode, (0, 2), f"[{name}] unexpected claude-stop rc={r_cs.returncode}: {r_cs.stderr}")
+                # 5. real git commit (runs pre-commit hook)
+                r_gc = git(repo, "commit", "-m", f"scenario {name}", env=hook_env)
+                ok_gc = (r_gc.returncode == 0)
+
+                verdicts = {
+                    "data_verify": ok_dv,
+                    "manifest_wt": ok_mf,
+                    "manifest_staged": ok_st,
+                    "claude_stop": ok_cs,
+                    "git_commit": ok_gc,
+                }
+                self.assertEqual(
+                    set(verdicts.values()),
+                    {expected_ok},
+                    f"Differential mismatch on '{name}': expected={expected_ok}, verdicts={verdicts}\n"
+                    f"dv={r_dv.stdout}\nmf={r_mf.stdout}\ncs={r_cs.stderr}\ngc={r_gc.stdout}{r_gc.stderr}",
+                )
 
 
 if __name__ == "__main__":

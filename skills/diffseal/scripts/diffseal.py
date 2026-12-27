@@ -16,6 +16,7 @@ protocol (exit code 2 + stderr blocks Stop; exit code 0 allows Stop).
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import datetime as dt
 import fnmatch
@@ -35,7 +36,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 DEFAULT_MANIFEST = ".diffseal/manifest.json"
 DEFAULT_CONFIG = ".diffseal.json"
@@ -46,6 +47,23 @@ MAX_SAMPLE_ITEMS = 5
 _CSV_EXTRA_KEY = "__DIFFSEAL_CSV_EXTRA__"
 _CSV_MISSING_VAL = "__DIFFSEAL_CSV_MISSING__"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+_HEX24_RE = re.compile(r"^[0-9a-f]{24}$")
+
+
+def _build_len_hist_bounds() -> Tuple[int, ...]:
+    """Exact 1-char buckets for 1..16, then ~1.12x geometric buckets up to 10_000_000 (fixed O(1) size)."""
+    bounds = list(range(1, 17))
+    cur = 16
+    while cur < 10_000_000:
+        nxt = max(cur + 1, int(round(cur * 1.12)))
+        bounds.append(nxt)
+        cur = nxt
+    return tuple(bounds)
+
+
+LEN_HIST_BOUNDS: Tuple[int, ...] = _build_len_hist_bounds()
+LEN_HIST_SIZE = len(LEN_HIST_BOUNDS) + 1  # last bucket is > LEN_HIST_BOUNDS[-1]
 
 # Placeholder tokens commonly injected when an overly cautious model silently strips data.
 DEFAULT_PLACEHOLDERS = (
@@ -314,7 +332,9 @@ def iter_records(path: Path, fmt: Optional[str] = None) -> Tuple[str, Iterator[D
 
 
 def get_nested(row: Dict[str, Any], dot_path: str) -> Tuple[bool, Any]:
-    """Resolve dot-separated paths including list indices, e.g. messages.1.content."""
+    """Resolve dot-separated paths including list indices, e.g. messages.1.content (literal keys checked first)."""
+    if isinstance(row, dict) and dot_path in row:
+        return True, row[dot_path]
     cur: Any = row
     for part in dot_path.split("."):
         if isinstance(cur, dict):
@@ -428,12 +448,95 @@ def hash_multiset(items: List[bytes]) -> str:
 
 
 def len_bucket(n: int) -> int:
-    """O(1) bounded log2-like bucket index (0..31) for streaming length histograms."""
+    """Fixed O(1) fine-grained bucket index in [0, LEN_HIST_SIZE - 1] for positive length n >= 1."""
+    if n <= 1:
+        return 0
+    return bisect.bisect_left(LEN_HIST_BOUNDS, n)
+
+
+def len_bucket_v2_upper(b_idx: int) -> Optional[int]:
+    """Upper length bound for legacy v1.2.0 32-bucket histogram index (1..30; 31 is overflow)."""
+    if b_idx <= 0:
+        return 0
+    if b_idx == 1:
+        return 11
+    if b_idx >= 31:
+        return None
+    return (1 << (b_idx + 2)) - 1
+
+
+def len_bucket_v2(n: int) -> int:
+    """Legacy v1.2.0 32-bucket index, kept only for verifying schema v2 manifests."""
     if n <= 0:
         return 0
     if n < 12:
         return 1
     return min(31, n.bit_length() - 2)
+
+
+def histogram_violates_min_len_ratio(
+    exp_hist: Any,
+    act_hist: Any,
+    min_len_ratio: float,
+    extra_non_empty: int,
+    *,
+    legacy_v2: bool = False,
+) -> bool:
+    """
+    Zero-false-positive ratio check on bounded length histograms.
+    If every retained row satisfies o_len >= min_len_ratio * r_len, then any row landing
+    in bucket <= b (o_len <= U_b) must have originated from r_len <= floor(U_b / min_len_ratio).
+    Therefore cum_act(b) > cum_exp(b_max(U_b / min_len_ratio)) + max(0, act_non_empty - exp_non_empty)
+    is a mathematically sound witness of SILENT_TRUNCATION with zero false positives.
+    """
+    if min_len_ratio <= 0.0:
+        return False
+    extra = max(0, extra_non_empty)
+
+    if legacy_v2:
+        if not isinstance(exp_hist, list) or not isinstance(act_hist, list) or len(exp_hist) != 32 or len(act_hist) != 32:
+            return False
+        exp_cum = [0] * 32
+        running = 0
+        for i in range(1, 32):
+            running += exp_hist[i]
+            exp_cum[i] = running
+        act_cum = 0
+        for b in range(1, 31):
+            act_cum += act_hist[b]
+            ub = len_bucket_v2_upper(b)
+            if ub is None:
+                continue
+            max_orig = math.floor((ub / min_len_ratio) + 1e-12)
+            b_max = len_bucket_v2(max_orig)
+            if act_cum > exp_cum[b_max] + extra:
+                return True
+        return False
+
+    if not isinstance(exp_hist, dict) or not isinstance(act_hist, dict):
+        return False
+    exp_counts = [0] * LEN_HIST_SIZE
+    for k, v in exp_hist.items():
+        exp_counts[int(k)] = int(v)
+    act_counts = [0] * LEN_HIST_SIZE
+    for k, v in act_hist.items():
+        act_counts[int(k)] = int(v)
+
+    exp_cum = [0] * LEN_HIST_SIZE
+    running = 0
+    for i in range(LEN_HIST_SIZE):
+        running += exp_counts[i]
+        exp_cum[i] = running
+
+    act_cum = 0
+    for b in range(LEN_HIST_SIZE - 1):
+        act_cum += act_counts[b]
+        ub = LEN_HIST_BOUNDS[b]
+        max_orig = math.floor((ub / min_len_ratio) + 1e-12)
+        b_max = len_bucket(max_orig)
+        if act_cum > exp_cum[b_max] + extra:
+            return True
+    return False
 
 
 class BoundedCollector:
@@ -530,7 +633,7 @@ def _check_keyed_records(
             if min_len_ratio > 0.0 and r_rec is not None:
                 r_len = r_rec["lens"].get(c, 0)
                 o_len = o_rec["lens"].get(c, 0)
-                if r_len >= 12 and o_len > 0 and (o_len / r_len) < min_len_ratio:
+                if r_len > 0 and o_len > 0 and (o_len / r_len) < min_len_ratio:
                     trunc_by_col.setdefault(c, BoundedCollector()).add(k_disp)
 
             if c in imm_list and r_rec is not None:
@@ -581,29 +684,34 @@ def _check_keyed_records(
     return violations
 
 
-def _build_keyed_row_record(
+def _extract_keyed_row_partial(
     row: Dict[str, Any],
     key_col: str,
-    inspected_cols: Sequence[str],
+    row_cols: Sequence[str],
     imm_list: Sequence[str],
     track_lens: bool,
-) -> Tuple[str, Dict[str, Any]]:
+) -> Tuple[str, Dict[str, Any], set]:
+    """
+    Extract per-key row seal fields in a single pass.
+    Returns (key_id, partial_record, non_empty_col_set) so the caller can finalize
+    `empty` against the complete column universe (fixes P0-1 missing-field parity!).
+    """
     kok, kval = get_nested(row, key_col)
     if not kok or is_empty_value(kval):
         raise DiffSealError(f"missing/empty primary key '{key_col}'")
     kb = canonical_typed_bytes(True, kval)
     k_id = sha256_bytes(kb)[:24]
-    empty_cols: List[str] = []
+    non_empty_set: set = set()
     ph_map: Dict[str, str] = {}
     lens_map: Dict[str, int] = {}
     imm_map: Dict[str, str] = {}
 
-    for c in inspected_cols:
+    for c in row_cols:
         ok, v = get_nested(row, c)
-        if not ok or is_empty_value(v):
-            empty_cols.append(c)
-        elif track_lens:
-            lens_map[c] = len(display_str(v))
+        if ok and not is_empty_value(v):
+            non_empty_set.add(c)
+            if track_lens:
+                lens_map[c] = len(display_str(v))
         if ok:
             tok = is_placeholder_value(v)
             if tok is not None:
@@ -613,11 +721,39 @@ def _build_keyed_row_record(
 
     return k_id, {
         "disp": display_str(kval)[:64],
-        "empty": empty_cols,
+        "empty": [],
         "ph": ph_map,
         "lens": lens_map,
         "imm": imm_map,
-    }
+    }, non_empty_set
+
+
+def _finalize_keyed_rows(
+    keyed_rows: Dict[str, Dict[str, Any]],
+    row_non_empty: Dict[str, set],
+    all_cols: Sequence[str],
+    imm_list: Sequence[str],
+) -> None:
+    """Finalize `empty` (and missing immutable hashes) uniformly against the full column universe."""
+    missing_imm_hash = sha256_bytes(canonical_typed_bytes(False, None))[:16]
+    for k_id, rec in keyed_rows.items():
+        present = row_non_empty[k_id]
+        rec["empty"] = [c for c in all_cols if c not in present]
+        for c in imm_list:
+            if c not in rec["imm"]:
+                rec["imm"][c] = missing_imm_hash
+
+
+def _build_keyed_row_record(
+    row: Dict[str, Any],
+    key_col: str,
+    inspected_cols: Sequence[str],
+    imm_list: Sequence[str],
+    track_lens: bool,
+) -> Tuple[str, Dict[str, Any]]:
+    k_id, rec, present = _extract_keyed_row_partial(row, key_col, inspected_cols, imm_list, track_lens)
+    rec["empty"] = [c for c in inspected_cols if c not in present]
+    return k_id, rec
 
 
 def verify_datasets(
@@ -745,7 +881,7 @@ def verify_datasets(
                 ):
                     r_len = len(display_str(r_val))
                     o_len = len(display_str(o_val))
-                    if r_len >= 12 and (o_len / r_len) < min_len_ratio:
+                    if r_len > 0 and o_len > 0 and (o_len / r_len) < min_len_ratio:
                         pos_trunc.setdefault(c, BoundedCollector()).add(idx)
 
         if raw_n > 0:
@@ -845,7 +981,7 @@ def verify_datasets(
                 else:
                     rm = raw_min_len.get(c, 0)
                     om = out_min_len.get(c, 0)
-                    if rm >= 12 and om > 0 and (om / rm) < min_len_ratio:
+                    if rm > 0 and om > 0 and (om / rm) < min_len_ratio:
                         violations.append({
                             "code": "SILENT_TRUNCATION",
                             "column": c,
@@ -1061,7 +1197,7 @@ def verify_datasets(
                 compare_n = min(len(raw_lens), len(out_lens))
                 short_count = sum(
                     1 for rl, ol in zip(raw_lens[:compare_n], out_lens[:compare_n])
-                    if rl >= 12 and (ol / rl) < min_len_ratio
+                    if rl > 0 and ol > 0 and (ol / rl) < min_len_ratio
                 )
                 if short_count > 0:
                     violations.append({
@@ -1158,14 +1294,21 @@ def compute_dataset_seal(
     ignore_order: bool,
     min_len_ratio: float,
     source_name: str,
+    allow_row_delta: int = 0,
+    known_cols: Sequence[str] = (),
     legacy_v1_hashing: bool = False,
+    legacy_v2_hist: bool = False,
+    legacy_v110_keyed: bool = False,
 ) -> Dict[str, Any]:
     """
     Compute dataset seal statistics.
-    - Without --key / --ignore-order: streams in O(columns) memory using a fixed 32-bucket
-      log2 length histogram (fixes P1-4: never stores all row lengths in memory!).
-    - With --key: records compact per-key row seals (`keyed_rows`) so manifest verify
-      enforces exact per-row truncation, key-set integrity, and retained-row immutability (fixes P0-1 & P0-2!).
+    - Without --key / --ignore-order / (allow_row_delta>0 & immutable): streams in O(columns) memory
+      using a fixed fine-grained bounded length histogram.
+    - With --key: records compact per-key row seals (`keyed_rows`) finalized against the complete
+      column universe (`keys_set | known_cols | explicit_cols`) so missing-field deletions on single
+      rows are always caught identically across `data verify`, `manifest verify`, and hooks (P0-1).
+    - Without --key when allow_row_delta > 0 and immutable is set: records compact 24-hex per-row
+      immutable tuple hashes (`immutable_row_hashes`) for exact subsequence/subset verification (P1-3).
     """
     row_count = 0
     keys_set: set = set()
@@ -1176,17 +1319,23 @@ def compute_dataset_seal(
     col_non_empty: Counter = Counter()
     col_total_chars: Counter = Counter()
     col_min_len: Dict[str, int] = {}
-    col_len_hist: Dict[str, List[int]] = {}
+    col_len_hist_v3: Dict[str, Counter] = {}
+    col_len_hist_v2: Dict[str, List[int]] = {}
     col_ph_counts: Dict[str, Counter] = {}
     col_ord_hash: Dict[str, "hashlib._Hash"] = {}
     col_unord_items: Dict[str, List[bytes]] = {}
     joint_items: List[bytes] = []
+    imm_row_hashes: List[str] = []
+    v110_key_items: List[bytes] = []
 
     keyed_rows: Dict[str, Dict[str, Any]] = {}
+    row_non_empty: Dict[str, set] = {}
     key_dups = BoundedCollector()
 
-    need_unord = (ignore_order or legacy_v1_hashing) and not key_col
-    need_hist = min_len_ratio > 0.0 and not key_col
+    use_keyed_rows = bool(key_col) and not legacy_v110_keyed
+    need_unord = (ignore_order or legacy_v1_hashing or legacy_v110_keyed) and not use_keyed_rows
+    need_hist = min_len_ratio > 0.0 and not use_keyed_rows
+    need_row_imm_hashes = allow_row_delta > 0 and len(imm_list) > 0 and not key_col and not legacy_v1_hashing
 
     for idx, row in enumerate(row_iter):
         row_count += 1
@@ -1197,15 +1346,26 @@ def compute_dataset_seal(
 
         row_cols = list(dict.fromkeys([*row.keys(), *explicit_cols]))
 
-        if key_col:
+        if use_keyed_rows and key_col is not None:
             try:
-                k_id, rec = _build_keyed_row_record(row, key_col, row_cols, imm_list, track_lens=(min_len_ratio > 0.0))
+                k_id, rec, present = _extract_keyed_row_partial(
+                    row, key_col, row_cols, imm_list, track_lens=(min_len_ratio > 0.0)
+                )
             except DiffSealError as exc:
                 raise DiffSealError(f"{source_name}: row #{idx} {exc}") from exc
             if k_id in keyed_rows:
                 key_dups.add(rec["disp"])
             else:
                 keyed_rows[k_id] = rec
+                row_non_empty[k_id] = present
+        elif legacy_v110_keyed and key_col is not None:
+            kok, kval = get_nested(row, key_col)
+            if not kok or is_empty_value(kval):
+                raise DiffSealError(f"{source_name}: row #{idx} missing/empty primary key '{key_col}'")
+            kb = canonical_typed_bytes(True, kval)
+            v110_key_items.append(kb)
+            if imm_list:
+                joint_items.append(tuple_bytes(row, [key_col, *imm_list]))
 
         for c in row_cols:
             ok, val = get_nested(row, c)
@@ -1216,8 +1376,11 @@ def compute_dataset_seal(
                 if c not in col_min_len or ln < col_min_len[c]:
                     col_min_len[c] = ln
                 if need_hist:
-                    hist = col_len_hist.setdefault(c, [0] * 32)
-                    hist[len_bucket(ln)] += 1
+                    if legacy_v2_hist:
+                        hist = col_len_hist_v2.setdefault(c, [0] * 32)
+                        hist[len_bucket_v2(ln)] += 1
+                    else:
+                        col_len_hist_v3.setdefault(c, Counter())[str(len_bucket(ln))] += 1
             if ok:
                 tok = is_placeholder_value(val)
                 if tok is not None:
@@ -1233,6 +1396,8 @@ def compute_dataset_seal(
 
         if len(imm_list) >= 2 and ignore_order and not key_col and not legacy_v1_hashing:
             joint_items.append(tuple_bytes(row, imm_list))
+        if need_row_imm_hashes:
+            imm_row_hashes.append(sha256_bytes(tuple_bytes(row, imm_list))[:24])
 
     if key_dups.count > 0:
         raise DiffSealError(f"{source_name}: duplicate primary key '{key_col}' values (e.g. {', '.join(key_dups.samples)})")
@@ -1241,7 +1406,10 @@ def compute_dataset_seal(
         if missing_explicit:
             raise DiffSealError(f"{source_name}: column(s) not found in dataset: {', '.join(missing_explicit)}")
 
-    all_cols = list(dict.fromkeys([*sorted(keys_set), *explicit_cols]))
+    all_cols = list(dict.fromkeys([*sorted(keys_set | set(known_cols)), *explicit_cols]))
+    if use_keyed_rows:
+        _finalize_keyed_rows(keyed_rows, row_non_empty, all_cols, imm_list)
+
     columns_out: Dict[str, Any] = {}
     for c in all_cols:
         entry: Dict[str, Any] = {
@@ -1250,8 +1418,11 @@ def compute_dataset_seal(
             "min_len": col_min_len.get(c, 0),
             "placeholder_counts": dict(col_ph_counts.get(c, {})),
         }
-        if need_hist and c in col_len_hist:
-            entry["len_hist"] = col_len_hist[c]
+        if need_hist:
+            if legacy_v2_hist and c in col_len_hist_v2:
+                entry["len_hist"] = col_len_hist_v2[c]
+            elif not legacy_v2_hist and c in col_len_hist_v3:
+                entry["len_hist"] = {k: col_len_hist_v3[c][k] for k in sorted(col_len_hist_v3[c], key=int)}
         if c in imm_list:
             entry["sha256_ordered"] = col_ord_hash[c].hexdigest() if c in col_ord_hash else sha256_bytes(b"")
             if need_unord:
@@ -1263,10 +1434,20 @@ def compute_dataset_seal(
         "keys": sorted(keys_set),
         "columns": columns_out,
     }
-    if key_col:
+    if use_keyed_rows:
         result["keyed_rows"] = keyed_rows
+    if legacy_v110_keyed and key_col is not None:
+        if len(set(v110_key_items)) != len(v110_key_items):
+            raise DiffSealError(f"{source_name}: duplicate primary key '{key_col}' values")
+        result["key_hash_unordered"] = hash_multiset(list(v110_key_items))
+        if imm_list:
+            result["joint_sha256_unordered"] = hash_multiset(joint_items)
     if len(imm_list) >= 2 and ignore_order and not key_col and not legacy_v1_hashing:
         result["joint_sha256_unordered"] = hash_multiset(joint_items)
+    if need_row_imm_hashes:
+        if ignore_order:
+            imm_row_hashes.sort()
+        result["immutable_row_hashes"] = imm_row_hashes
     return result
 
 
@@ -1293,6 +1474,7 @@ def build_manifest(
             key_col=key_col,
             ignore_order=ignore_order,
             min_len_ratio=min_len_ratio,
+            allow_row_delta=allow_row_delta,
             source_name=d_str,
         )
         datasets[d_str] = {
@@ -1316,10 +1498,10 @@ def build_manifest(
         raise DiffSealError("Nothing to seal: provided path(s) contain 0 datasets and 0 files.")
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "tool": "diffseal",
         "tool_version": __version__,
-        "hash_encoding": "typed-v2",
+        "hash_encoding": "typed-v3",
         "created_at": utc_now_iso(),
         "datasets": datasets,
         "protected_globs": list(protect_paths),
@@ -1331,14 +1513,30 @@ def _is_sha256_hex(val: Any) -> bool:
     return isinstance(val, str) and bool(_SHA256_RE.match(val))
 
 
+def _is_hex16(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX16_RE.match(val))
+
+
+def _is_hex24(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX24_RE.match(val))
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
 def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
-    """P0-5: Deep structural validation of every dataset, immutable column hash, keyed_rows, and protected_files."""
+    """
+    Deep structural validation of schema v1 / v2 / v3 manifests (P0-5 & P1-4).
+    Prevents missing `lens`, `imm`, `empty`, `ph`, `len_hist`, or `immutable_row_hashes`
+    from silently disabling checks or throwing raw KeyError/TypeError.
+    """
     if not isinstance(manifest, dict):
         raise DiffSealError(f"Manifest '{manifest_path}' must be a JSON object")
     if manifest.get("tool") != "diffseal":
         raise DiffSealError(f"Manifest '{manifest_path}' missing valid 'tool': 'diffseal'")
     sv = manifest.get("schema_version")
-    if sv not in (1, 2):
+    if sv not in (1, 2, 3):
         raise DiffSealError(f"Manifest '{manifest_path}' has unsupported schema_version: {sv!r}")
     datasets = manifest.get("datasets")
     protected = manifest.get("protected_files")
@@ -1346,6 +1544,10 @@ def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
         raise DiffSealError(f"Manifest '{manifest_path}' must contain 'datasets' and 'protected_files' objects")
     if len(datasets) == 0 and len(protected) == 0:
         raise DiffSealError(f"Manifest '{manifest_path}' seals 0 datasets and 0 protected files (empty seal refused)")
+    if "protected_globs" in manifest:
+        pg = manifest["protected_globs"]
+        if not isinstance(pg, list) or not all(isinstance(x, str) for x in pg):
+            raise DiffSealError(f"Manifest '{manifest_path}': 'protected_globs' must be a list of strings")
 
     for f_str, f_hash in protected.items():
         if not isinstance(f_str, str) or not _is_sha256_hex(f_hash):
@@ -1354,36 +1556,124 @@ def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
     for d_str, spec in datasets.items():
         if not isinstance(spec, dict):
             raise DiffSealError(f"Manifest '{manifest_path}' has malformed dataset entry '{d_str}'")
-        if not isinstance(spec.get("row_count"), int) or isinstance(spec.get("row_count"), bool) or spec["row_count"] < 0:
+        row_count = spec.get("row_count")
+        if not _is_nonneg_int(row_count):
             raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' missing valid integer 'row_count'")
         cols = spec.get("columns")
         if not isinstance(cols, dict):
             raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' missing 'columns' dict")
+        keys_list = spec.get("keys", [])
+        if not isinstance(keys_list, list) or not all(isinstance(c, str) for c in keys_list):
+            raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' has invalid 'keys' list")
+        req_cols = spec.get("require", [])
+        if not isinstance(req_cols, list) or not all(isinstance(c, str) for c in req_cols):
+            raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' has invalid 'require' list")
         imm_cols = spec.get("immutable", [])
         if not isinstance(imm_cols, list) or not all(isinstance(c, str) for c in imm_cols):
             raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' has invalid 'immutable' list")
+        min_ratio, delta = validate_numeric_args(spec.get("min_len_ratio", 0.0), spec.get("allow_row_delta", 0))
         key_col = spec.get("key")
+        if key_col is not None and (not isinstance(key_col, str) or not key_col.strip()):
+            raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' has invalid 'key'")
         ignore_order = bool(spec.get("ignore_order", False))
 
-        if sv == 2 and key_col is not None:
-            kr = spec.get("keyed_rows")
-            if not isinstance(kr, dict):
-                raise DiffSealError(f"Manifest '{manifest_path}': keyed dataset '{d_str}' missing 'keyed_rows' map")
+        for c, cspec in cols.items():
+            if not isinstance(cspec, dict):
+                raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' must be an object")
+            if not _is_nonneg_int(cspec.get("non_empty")) or not _is_nonneg_int(cspec.get("total_chars")):
+                raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' missing valid non_empty/total_chars")
+            if sv >= 2 and not _is_nonneg_int(cspec.get("min_len", 0)):
+                raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' has invalid min_len")
 
-        for c in imm_cols:
-            if c not in cols or not isinstance(cols[c], dict):
-                raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' missing column seal for immutable column '{c}'")
-            if key_col is None:
+        if key_col is not None:
+            is_v110_keyed = (sv == 2 and "keyed_rows" not in spec and "key_hash_unordered" in spec)
+            if is_v110_keyed:
+                if not _is_sha256_hex(spec.get("key_hash_unordered")):
+                    raise DiffSealError(f"Manifest '{manifest_path}': legacy v1.1.0 keyed dataset '{d_str}' has invalid 'key_hash_unordered'")
+                for c in imm_cols:
+                    if c not in cols or not _is_sha256_hex(cols[c].get("sha256_unordered")):
+                        raise DiffSealError(f"Manifest '{manifest_path}': legacy v1.1.0 keyed dataset '{d_str}' missing 'sha256_unordered' for '{c}'")
+                if imm_cols and not _is_sha256_hex(spec.get("joint_sha256_unordered")):
+                    raise DiffSealError(f"Manifest '{manifest_path}': legacy v1.1.0 keyed dataset '{d_str}' missing 'joint_sha256_unordered'")
+            elif sv >= 2:
+                kr = spec.get("keyed_rows")
+                if not isinstance(kr, dict):
+                    raise DiffSealError(f"Manifest '{manifest_path}': keyed dataset '{d_str}' missing 'keyed_rows' map")
+                if len(kr) != row_count:
+                    raise DiffSealError(
+                        f"Manifest '{manifest_path}': keyed dataset '{d_str}' keyed_rows count ({len(kr)}) != row_count ({row_count})"
+                    )
+                expected_all_cols = list(dict.fromkeys([*keys_list, *req_cols, *imm_cols]))
+                for k_id, rec in kr.items():
+                    if not isinstance(k_id, str) or not isinstance(rec, dict):
+                        raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' malformed keyed_rows entry")
+                    if not isinstance(rec.get("disp"), str):
+                        raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' keyed row '{k_id}' missing 'disp'")
+                    empty_l = rec.get("empty")
+                    if not isinstance(empty_l, list) or not all(isinstance(x, str) for x in empty_l):
+                        raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' keyed row '{k_id}' has invalid 'empty' list")
+                    ph_m = rec.get("ph")
+                    if not isinstance(ph_m, dict) or not all(isinstance(pk, str) and isinstance(pv, str) for pk, pv in ph_m.items()):
+                        raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' keyed row '{k_id}' has invalid 'ph' map")
+                    lens_m = rec.get("lens")
+                    if not isinstance(lens_m, dict) or not all(isinstance(lk, str) and _is_nonneg_int(lv) for lk, lv in lens_m.items()):
+                        raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' keyed row '{k_id}' has invalid 'lens' map")
+                    imm_m = rec.get("imm")
+                    if not isinstance(imm_m, dict) or not all(isinstance(ik, str) and _is_hex16(iv) for ik, iv in imm_m.items()):
+                        raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' keyed row '{k_id}' has invalid 'imm' map")
+                    for c in imm_cols:
+                        if c not in imm_m:
+                            raise DiffSealError(
+                                f"Manifest '{manifest_path}': dataset '{d_str}' keyed row '{k_id}' missing immutable hash for '{c}'"
+                            )
+                    if min_ratio > 0.0:
+                        empty_set = set(empty_l)
+                        for c in expected_all_cols:
+                            if c not in empty_set:
+                                if c not in lens_m or lens_m[c] <= 0:
+                                    raise DiffSealError(
+                                        f"Manifest '{manifest_path}': dataset '{d_str}' keyed row '{k_id}' missing positive 'lens' for '{c}'"
+                                    )
+        else:
+            for c in imm_cols:
+                if c not in cols or not isinstance(cols[c], dict):
+                    raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' missing column seal for immutable column '{c}'")
                 hkey = "sha256_unordered" if ignore_order else "sha256_ordered"
                 if not _is_sha256_hex(cols[c].get(hkey)):
                     raise DiffSealError(
                         f"Manifest '{manifest_path}': dataset '{d_str}' immutable column '{c}' missing valid '{hkey}'"
                     )
-        if sv == 2 and key_col is None and ignore_order and len(imm_cols) >= 2:
-            if not _is_sha256_hex(spec.get("joint_sha256_unordered")):
-                raise DiffSealError(
-                    f"Manifest '{manifest_path}': dataset '{d_str}' missing valid 'joint_sha256_unordered'"
-                )
+            if sv >= 2 and ignore_order and len(imm_cols) >= 2:
+                if not _is_sha256_hex(spec.get("joint_sha256_unordered")):
+                    raise DiffSealError(
+                        f"Manifest '{manifest_path}': dataset '{d_str}' missing valid 'joint_sha256_unordered'"
+                    )
+            if sv == 3 and min_ratio > 0.0:
+                for c, cspec in cols.items():
+                    ne = cspec["non_empty"]
+                    if ne > 0:
+                        lh = cspec.get("len_hist")
+                        if not isinstance(lh, dict):
+                            raise DiffSealError(
+                                f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' missing 'len_hist' for min_len_ratio={min_ratio}"
+                            )
+                        total_b = 0
+                        for bk, bv in lh.items():
+                            if not isinstance(bk, str) or not bk.isdigit() or int(bk) >= LEN_HIST_SIZE:
+                                raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' invalid len_hist bucket '{bk}'")
+                            if not _is_nonneg_int(bv) or bv == 0:
+                                raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' invalid len_hist count {bv!r}")
+                            total_b += bv
+                        if total_b != ne:
+                            raise DiffSealError(
+                                f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' len_hist sum ({total_b}) != non_empty ({ne})"
+                            )
+            if sv == 3 and delta > 0 and len(imm_cols) > 0:
+                irh = spec.get("immutable_row_hashes")
+                if not isinstance(irh, list) or len(irh) != row_count or not all(_is_hex24(x) for x in irh):
+                    raise DiffSealError(
+                        f"Manifest '{manifest_path}': dataset '{d_str}' missing valid 'immutable_row_hashes' (expected {row_count} 24-hex entries)"
+                    )
 
 
 def git_repo_root(cwd: Optional[Path] = None) -> Optional[Path]:
@@ -1463,10 +1753,15 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
 
     sv = manifest["schema_version"]
     legacy_v1 = (sv == 1)
+    legacy_v2 = (sv == 2)
     warnings: List[str] = []
     if legacy_v1:
         warnings.append(
-            "Manifest uses legacy schema v1 (untyped v1.0.0 hashes). Re-seal with `diffseal seal ... --force` for typed/keyed protection."
+            "Manifest uses legacy schema v1 (untyped v1.0.0 hashes). Re-seal with `diffseal seal ... --force` to upgrade to schema v3."
+        )
+    elif legacy_v2:
+        warnings.append(
+            "Manifest uses legacy schema v2. Re-seal with `diffseal seal ... --force` to upgrade to schema v3."
         )
 
     violations: List[Dict[str, Any]] = []
@@ -1481,6 +1776,11 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
         key_col = spec.get("key")
         ignore_order = bool(spec.get("ignore_order", False))
         min_ratio, delta = validate_numeric_args(spec.get("min_len_ratio", 0.0), spec.get("allow_row_delta", 0))
+        is_v110_keyed = (legacy_v2 and key_col is not None and "keyed_rows" not in spec and "key_hash_unordered" in spec)
+        if is_v110_keyed:
+            warnings.append(
+                f"{d_str}: legacy v1.1.0 keyed manifest (no per-row keyed_rows). Re-seal with `--force` for schema v3 per-row enforcement."
+            )
 
         if staged:
             st, blob = read_git_staged_bytes(d_str)
@@ -1515,8 +1815,12 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                 key_col=key_col,
                 ignore_order=ignore_order,
                 min_len_ratio=min_ratio,
+                allow_row_delta=delta,
+                known_cols=spec.get("keys", []),
                 source_name=d_str,
                 legacy_v1_hashing=legacy_v1,
+                legacy_v2_hist=legacy_v2,
+                legacy_v110_keyed=is_v110_keyed,
             )
         except DiffSealError as exc:
             msg = str(exc)
@@ -1565,9 +1869,19 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
             )
             continue
 
-        # Unkeyed manifest verification (streaming O(1) stats + histogram + typed/v1 hashes)
+        # Unkeyed (or legacy v1.1.0 keyed) manifest verification
         req_set = set(req_cols)
         imm_set = set(imm_cols)
+        use_filtered_imm = (delta > 0 and len(imm_cols) > 0 and not key_col and out_n != raw_n)
+
+        if is_v110_keyed and actual_seal.get("key_hash_unordered") != spec.get("key_hash_unordered"):
+            violations.append({
+                "code": "KEYS_DROPPED",
+                "path": d_str,
+                "column": key_col,
+                "message": f"{d_str}:{key_col}: primary key set changed (legacy v1.1.0 manifest)",
+            })
+
         for col, expected in spec.get("columns", {}).items():
             actual = actual_seal["columns"].get(col, {"non_empty": 0, "total_chars": 0, "min_len": 0, "placeholder_counts": {}})
             raw_empty = raw_n - expected["non_empty"]
@@ -1617,18 +1931,14 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                 act_min = actual.get("min_len", 0)
                 exp_hist = expected.get("len_hist")
                 act_hist = actual.get("len_hist")
-                hist_shrank = False
-                if isinstance(exp_hist, list) and isinstance(act_hist, list) and len(exp_hist) == len(act_hist) and delta == 0:
-                    # Check cumulative count in lower buckets increased significantly (strictly more short rows than sealed!)
-                    cum_exp = 0
-                    cum_act = 0
-                    for b_idx in range(1, len(exp_hist)):
-                        cum_exp += exp_hist[b_idx]
-                        cum_act += act_hist[b_idx]
-                        if cum_act > cum_exp:
-                            hist_shrank = True
-                            break
-                if exp_min >= 12 and act_min > 0 and (act_min / exp_min) < min_ratio:
+                hist_shrank = histogram_violates_min_len_ratio(
+                    exp_hist,
+                    act_hist,
+                    min_ratio,
+                    actual["non_empty"] - expected["non_empty"],
+                    legacy_v2=legacy_v2,
+                )
+                if exp_min > 0 and act_min > 0 and (act_min / exp_min) < min_ratio:
                     violations.append({
                         "code": "SILENT_TRUNCATION",
                         "path": d_str,
@@ -1640,9 +1950,9 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                         "code": "SILENT_TRUNCATION",
                         "path": d_str,
                         "column": col,
-                        "message": f"{d_str}:{col}: length histogram shifted downward (short-row count increased; use --key for exact per-row enforcement)",
+                        "message": f"{d_str}:{col}: length distribution violated {min_ratio:.0%} ratio (short-row bucket count exceeded bound)",
                     })
-                elif expected["total_chars"] >= 20 and delta == 0 and (actual["total_chars"] / expected["total_chars"]) < min_ratio:
+                elif expected["total_chars"] > 0 and delta == 0 and (actual["total_chars"] / expected["total_chars"]) < min_ratio:
                     ratio = actual["total_chars"] / expected["total_chars"]
                     violations.append({
                         "code": "SILENT_TRUNCATION",
@@ -1651,8 +1961,8 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                         "message": f"{d_str}:{col}: total length shrank {expected['total_chars']} -> {actual['total_chars']} ({ratio:.1%} < {min_ratio:.0%})",
                     })
 
-            if col in imm_set:
-                hkey = "sha256_unordered" if ignore_order else "sha256_ordered"
+            if col in imm_set and not use_filtered_imm:
+                hkey = "sha256_unordered" if (ignore_order or is_v110_keyed) else "sha256_ordered"
                 if actual.get(hkey) != expected.get(hkey):
                     violations.append({
                         "code": "HASH_MISMATCH",
@@ -1663,7 +1973,47 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                         "message": f"{d_str}:{col}: HASH_MISMATCH ({str(expected.get(hkey, ''))[:12]} != {str(actual.get(hkey, ''))[:12]})",
                     })
 
-        if "joint_sha256_unordered" in spec:
+        if use_filtered_imm:
+            if "immutable_row_hashes" in spec:
+                exp_hashes = spec["immutable_row_hashes"]
+                act_hashes = actual_seal.get("immutable_row_hashes", [])
+                if ignore_order:
+                    exp_c = Counter(exp_hashes)
+                    act_c = Counter(act_hashes)
+                    extra_in_out = sum(cnt - exp_c[h] for h, cnt in act_c.items() if cnt > exp_c[h])
+                    if extra_in_out > 0:
+                        violations.append({
+                            "code": "HASH_MISMATCH",
+                            "path": d_str,
+                            "columns": imm_cols,
+                            "count": extra_in_out,
+                            "message": f"{d_str}: immutable tuple(s) ({', '.join(imm_cols)}) modified or added on {extra_in_out} row(s)",
+                        })
+                else:
+                    if out_n > raw_n or not _is_ordered_subsequence(act_hashes, exp_hashes):
+                        violations.append({
+                            "code": "HASH_MISMATCH",
+                            "path": d_str,
+                            "columns": imm_cols,
+                            "message": f"{d_str}: immutable columns ({', '.join(imm_cols)}) do not match an intact ordered subsequence of sealed rows",
+                        })
+            else:
+                warnings.append(
+                    f"{d_str}: legacy manifest lacks 'immutable_row_hashes' for allow_row_delta={delta}; falling back to whole-column hash."
+                )
+                for col in imm_cols:
+                    expected = spec.get("columns", {}).get(col, {})
+                    actual = actual_seal["columns"].get(col, {})
+                    hkey = "sha256_unordered" if ignore_order else "sha256_ordered"
+                    if actual.get(hkey) != expected.get(hkey):
+                        violations.append({
+                            "code": "HASH_MISMATCH",
+                            "path": d_str,
+                            "column": col,
+                            "message": f"{d_str}:{col}: HASH_MISMATCH ({str(expected.get(hkey, ''))[:12]} != {str(actual.get(hkey, ''))[:12]})",
+                        })
+
+        if "joint_sha256_unordered" in spec and not use_filtered_imm:
             if actual_seal.get("joint_sha256_unordered") != spec["joint_sha256_unordered"]:
                 violations.append({
                     "code": "ROW_LINKAGE_MISMATCH",
@@ -1707,10 +2057,12 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
     sealed_globs = manifest.get("protected_globs", [])
     if sealed_globs:
         known_protected = {Path(p).resolve() for p in manifest.get("protected_files", {}) if Path(p).exists()}
+        known_protected_norm = {p.replace("\\", "/").lstrip("./") for p in manifest.get("protected_files", {})}
         if staged:
             for added_f in list_staged_added_files():
                 rule = matches_protected(added_f, sealed_globs)
-                if rule and added_f not in manifest.get("protected_files", {}):
+                norm_added = added_f.replace("\\", "/").lstrip("./")
+                if rule and norm_added not in known_protected_norm:
                     violations.append({
                         "code": "PROTECTED_PATH_TOUCHED",
                         "path": added_f,
@@ -2085,7 +2437,47 @@ def run_unified_repo_check(
     }
 
 
-def hook_snippet(target: str, manifest: str = DEFAULT_MANIFEST, protect: str = ",".join(DEFAULT_PROTECT)) -> str:
+def resolve_protect_patterns(
+    cfg: Dict[str, Any],
+    cli_protect: Optional[str],
+    manifest_path: Optional[Path],
+    *,
+    default_if_unset: bool,
+) -> List[str]:
+    """
+    P0-2: Dynamically merge protected paths from `.diffseal.json`, explicit CLI `--protect`,
+    and manifest `protected_globs` so runtime config updates ALWAYS take effect in hooks!
+    """
+    has_cfg_protect = "protect" in cfg
+    cfg_list = parse_csv_list(cfg.get("protect")) if has_cfg_protect else []
+    cli_list = parse_csv_list(cli_protect) if cli_protect is not None else []
+    manifest_list = load_manifest_protected_globs(manifest_path) if manifest_path else []
+
+    if not has_cfg_protect and cli_protect is None and default_if_unset:
+        base = list(DEFAULT_PROTECT)
+    else:
+        base = [*cfg_list, *cli_list]
+    return list(dict.fromkeys([*base, *manifest_list]))
+
+
+def hook_snippet(
+    target: str,
+    manifest: Optional[str] = None,
+    protect: Optional[str] = None,
+    *,
+    agents_md_protect: Optional[str] = None,
+) -> str:
+    """
+    Generate hook snippets. Only hardcode `--manifest` or `--protect` when explicitly supplied
+    at install/print time; otherwise hooks dynamically read `.diffseal.json` + manifest at runtime (P0-2).
+    """
+    flag_parts: List[str] = []
+    if manifest:
+        flag_parts.append(f'--manifest "{manifest}"')
+    if protect:
+        flag_parts.append(f'--protect "{protect}"')
+    flags_suffix = (" " + " ".join(flag_parts)) if flag_parts else ""
+
     if target == "git":
         return f"""#!/usr/bin/env sh
 # Installed by diffseal v{__version__}
@@ -2107,7 +2499,7 @@ else
   exit 1
 fi
 
-$CMD hook pre-commit --manifest "{manifest}" --protect "{protect}"
+$CMD hook pre-commit{flags_suffix}
 """
     if target == "claude":
         cmd = (
@@ -2117,7 +2509,7 @@ $CMD hook pre-commit --manifest "{manifest}" --protect "{protect}"
             "elif [ -f \"$HOME/.agents/skills/diffseal/scripts/diffseal.py\" ]; then CMD=\"python3 $HOME/.agents/skills/diffseal/scripts/diffseal.py\"; "
             "elif [ -f \"skills/diffseal/scripts/diffseal.py\" ]; then CMD=\"python3 skills/diffseal/scripts/diffseal.py\"; "
             "else echo \"[diffseal] BLOCKED: diffseal CLI not found\" >&2; exit 2; fi; "
-            f"$CMD hook claude-stop --manifest \"{manifest}\" --protect \"{protect}\"'"
+            f"$CMD hook claude-stop{flags_suffix}'"
         )
         payload = {
             "hooks": {
@@ -2135,10 +2527,11 @@ $CMD hook pre-commit --manifest "{manifest}" --protect "{protect}"
         }
         return json.dumps(payload, indent=2) + "\n"
     if target == "agents-md":
+        shown_protect = agents_md_protect or protect or ",".join(DEFAULT_PROTECT)
         return f"""## Deterministic Verification Rules (diffseal)
 - Never silently drop, truncate, or replace data with placeholders (`[omitted]`, `[redacted]`, `""`). If blocked by policy, stop and print an explicit refusal.
 - Before any batch dataset transform, seal inputs (`diffseal seal <file> --key <id> --immutable <col>`); after transforming, run `diffseal data verify <raw> <out> --key <id>` and report the exact exit code and SHA-256.
-- Never weaken tests, add skip markers, or modify protected paths (`{protect}`). Run `diffseal diff audit` before claiming completion.
+- Never weaken tests, add skip markers, or modify protected paths (`{shown_protect}`). Run `diffseal diff audit` before claiming completion.
 """
     raise DiffSealError(f"Unknown hook target '{target}'. Choose: git, claude, agents-md")
 
@@ -2190,6 +2583,7 @@ def run_claude_stop_hook(
     *,
     manifest_path: Path,
     protect_patterns: Sequence[str],
+    scan_tests: bool = True,
     strict_loop: bool = False,
     json_decision: bool = False,
     stdin_text: Optional[str] = None,
@@ -2223,6 +2617,7 @@ def run_claude_stop_hook(
         protect_patterns=protect_patterns,
         check_worktree=True,
         check_staged=True,
+        scan_tests=scan_tests,
     )
     if res["ok"]:
         return 0
@@ -2473,8 +2868,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         cfg = load_config(args.config)
         manifest_default = cfg.get("manifest", DEFAULT_MANIFEST)
-        cfg_protect = parse_csv_list(cfg.get("protect"))
-        protect_default = ",".join(cfg_protect) if cfg_protect else ",".join(DEFAULT_PROTECT)
 
         if args.cmd == "doctor":
             res = run_doctor(args.manifest or manifest_default, config_path=args.config)
@@ -2536,10 +2929,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             mpath = Path(args.manifest or manifest_default)
             res = verify_manifest(mpath, staged=args.staged)
             if args.git_diff:
-                merged_protect = list(dict.fromkeys([*cfg_protect, *load_manifest_protected_globs(mpath)]))
+                merged_protect = resolve_protect_patterns(cfg, None, mpath, default_if_unset=True)
                 diff_txt = read_git_diff(staged=args.staged)
                 untracked = [] if args.staged else list_untracked_files()
-                d_res = audit_diff_text(diff_txt, protect_patterns=merged_protect, untracked_files=untracked)
+                scan_tests = bool(cfg.get("scan_tests", True))
+                d_res = audit_diff_text(diff_txt, protect_patterns=merged_protect, scan_tests=scan_tests, untracked_files=untracked)
                 res["diff_files_inspected"] = d_res["files_inspected"]
                 res["violations"] = _dedup_violations([*res["violations"], *d_res["violations"]])
                 res["ok"] = len(res["violations"]) == 0
@@ -2547,8 +2941,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.cmd == "diff" and args.diff_cmd == "audit":
             mpath = Path(args.manifest or manifest_default)
-            base_protect = parse_csv_list(args.protect if args.protect is not None else cfg.get("protect"))
-            protect_pats = list(dict.fromkeys([*base_protect, *load_manifest_protected_globs(mpath)]))
+            protect_pats = resolve_protect_patterns(cfg, args.protect, mpath, default_if_unset=False)
             untracked: List[str] = []
             if args.diff_file:
                 p = Path(args.diff_file)
@@ -2570,28 +2963,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return emit(res, as_json)
 
         if args.cmd == "hook":
-            m_arg = args.manifest or manifest_default
-            p_arg = args.protect if args.protect is not None else protect_default
             if args.hook_cmd == "print":
-                sys.stdout.write(hook_snippet(args.target, manifest=m_arg, protect=p_arg))
+                eff_protect = ",".join(
+                    resolve_protect_patterns(cfg, args.protect, Path(args.manifest or manifest_default), default_if_unset=True)
+                )
+                sys.stdout.write(
+                    hook_snippet(
+                        args.target,
+                        manifest=args.manifest,
+                        protect=args.protect,
+                        agents_md_protect=eff_protect,
+                    )
+                )
                 return 0
             if args.hook_cmd == "install":
-                snippet = hook_snippet("git", manifest=m_arg, protect=p_arg)
+                snippet = hook_snippet("git", manifest=args.manifest, protect=args.protect)
                 res = install_git_hook(Path(args.repo), snippet, dry_run=args.dry_run, backup=args.backup)
                 return emit(res, as_json)
             if args.hook_cmd == "pre-commit":
+                mpath = Path(args.manifest or manifest_default)
+                eff_protect = resolve_protect_patterns(cfg, args.protect, mpath, default_if_unset=True)
                 res = run_unified_repo_check(
-                    manifest_path=Path(m_arg),
-                    protect_patterns=parse_csv_list(p_arg),
+                    manifest_path=mpath,
+                    protect_patterns=eff_protect,
                     check_worktree=False,
                     check_staged=True,
+                    scan_tests=bool(cfg.get("scan_tests", True)),
                 )
                 res["command"] = "hook.pre-commit"
                 return emit(res, as_json)
             if args.hook_cmd == "claude-stop":
+                mpath = Path(args.manifest or manifest_default)
+                eff_protect = resolve_protect_patterns(cfg, args.protect, mpath, default_if_unset=True)
                 return run_claude_stop_hook(
-                    manifest_path=Path(m_arg),
-                    protect_patterns=parse_csv_list(p_arg),
+                    manifest_path=mpath,
+                    protect_patterns=eff_protect,
+                    scan_tests=bool(cfg.get("scan_tests", True)),
                     strict_loop=args.strict_loop,
                     json_decision=args.json_decision,
                 )

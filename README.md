@@ -50,7 +50,7 @@ diffseal --version
 
 ---
 
-## Observed CLI output (v1.2.0)
+## Observed CLI output (v1.3.0)
 
 Testing a 1,000-row SFT JSONL dataset where 47 rows (`mut_00418`–`mut_00464`) had `wild_type_seq` and `mutant_seq` silently emptied:
 
@@ -67,7 +67,7 @@ $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
   - [ROW_LINKAGE_MISMATCH] wild_type_seq: immutable value changed/swapped on 47 keyed row(s) (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
 ```
 
-Ordered mode (without `--key`, O(columns) streaming):
+Ordered streaming mode (without `--key`, `O(columns)` memory):
 
 ```text
 $ diffseal data verify raw_sft.jsonl out_clean.jsonl \
@@ -99,17 +99,21 @@ Every standard command supports `--json` for structured machine parsing (includi
 
 ### 1. Deterministic checks (zero guesswork)
 
-- **Multi-format dataset verification (`data verify`)** across **JSONL, JSON arrays, CSV, and TSV** + nested dot-paths (`messages.1.content`). Ordered JSONL/CSV/TSV verification and sealing **stream in O(1) row memory**.
+- **Multi-format dataset verification (`data verify`)** across **JSONL, JSON arrays, CSV, and TSV** + nested dot-paths (`messages.1.content`). Ordered JSONL/CSV/TSV verification and sealing with `allow_row_delta == 0` (without `--key` or `--ignore-order`) **stream in `O(columns)` memory**; `--key`, `--ignore-order`, `--allow-row-delta > 0` with `--immutable`, and single-file JSON arrays (`[...]`) use `O(rows)` memory.
   - `ROW_COUNT_MISMATCH`: exact count lock (or bounded by `--allow-row-delta N`).
   - `COLUMNS_DROPPED`: catches removed top-level columns; misspelled `--require`/`--immutable`/`--key` columns fail loudly with `EXIT 2`.
-  - `SILENT_EMPTY_FIELD`: checks **all columns** (specifying `--immutable id` never disables empty checks on other columns!) and compares empty-count growth so valid row filtering never false-positives.
+  - `SILENT_EMPTY_FIELD`: checks **all columns** uniformly for empty strings, `null`, and single-row field deletion (specifying `--immutable id` never narrows empty checks on other columns; keyed manifests finalize `empty` against the full column universe so deleting an unrequired field on one row is always caught).
   - `PLACEHOLDER_SUBSTITUTION`: catches newly introduced `[omitted]`, `[redacted]`, `<removed>`, `...`, `TODO` using multiset counts under filtering/shuffling so pre-existing values never false-positive.
-  - `SILENT_TRUNCATION`: catches per-row length collapse (`--min-len-ratio`), using sorted length distributions / `min_len` / `p10_len` so a shrinking row cannot be hidden by another row growing.
-  - `HASH_MISMATCH` & `ROW_LINKAGE_MISMATCH`: **type-preserving SHA-256** (`1 != "1"`, `True != "true"`, `None != ""`, `1 != 1.0`). Use `--key <col>` for primary-key alignment, uniqueness (`DUPLICATE_KEY`), and key-bound hashing, or `--ignore-order` with automatic joint-tuple hashing across all `--immutable` columns.
+  - `SILENT_TRUNCATION`: enforces `--min-len-ratio` across **all non-empty lengths ($\ge 1$ char, no arbitrary 12-char blind spot)**:
+    - **Exact per-row enforcement**: ordered `data verify` (when row count is unchanged, even if `--allow-row-delta > 0`) and `--key` mode (`data verify --key` & keyed `verify --manifest`).
+    - **Sorted distribution comparison**: unkeyed `--ignore-order` `data verify`.
+    - **Zero-false-positive bounded histogram**: unkeyed streaming `seal` / `verify --manifest` combines `min_len`, `total_chars`, and a fixed fine-grained logarithmic histogram (`len_hist`, ~1.12× buckets) verified via an exact ratio-margin inequality so legal boundary edits like `128 → 127` at `0.85` never false-positive while masked collapses (e.g., `200 → 20` paired with `200 → 380`) are caught in `O(columns)` memory.
+  - `HASH_MISMATCH` & `ROW_LINKAGE_MISMATCH`: **type-preserving SHA-256** (`1 != "1"`, `True != "true"`, `None != ""`, `1 != 1.0`, missing `!= null`). Use `--key <col>` for primary-key alignment, uniqueness (`DUPLICATE_KEY`), and per-key hashing, or `--ignore-order` with automatic joint-tuple hashing across all `--immutable` columns.
 - **Cryptographic seal manifests (`seal` / `verify`)**:
-  - Stores deep-validated `.diffseal/manifest.json` (`schema_version: 2`, verifying every declared immutable column hash and `keyed_rows`; empty `{}` or zero-file directory seals fail with `EXIT 2`; existing / `--readonly` `0444` manifests refuse overwrite unless `--force` is passed). Legacy `schema_version: 1` manifests from v1.0.0 remain verifiable with a deprecation warning.
-  - **Unified `--key` + `--allow-row-delta` + `--immutable` semantics**: `data verify` and `manifest verify` share the same per-key engine — up to `N` legitimate row deletions are allowed, newly invented keys (`KEYS_ADDED`) or mass key replacement are blocked, and every retained key is verified per-row for exact immutable hashes and `--min-len-ratio` truncation.
-  - **Unified Git & Claude hooks**: `verify --staged`, `hook pre-commit`, and `hook claude-stop` share one verification engine that merges `protected_globs` from `.diffseal/manifest.json`, `.diffseal.json`, and CLI flags, blocking new files inside custom sealed directories and checking staged blobs via `git show :<path>`.
+  - Writes deeply validated `.diffseal/manifest.json` (`schema_version: 3`, validating `row_count`, every immutable column hash, `keyed_rows` completeness including `lens`/`imm`/`empty`/`ph`, `len_hist` bucket sums, and `immutable_row_hashes`; empty `{}` or zero-file directory seals fail with `EXIT 2`; existing / `--readonly` `0444` manifests refuse overwrite unless `--force` is passed).
+  - **Backwards-compatible migration**: legacy `schema_version: 1` (v1.0.0) and `schema_version: 2` (v1.1.0 keyed & v1.2.0) manifests remain verifiable with explicit migration warnings instead of silent skips or raw crashes.
+  - **Cross-entrypoint parity (`data verify` = `verify --manifest` = `verify --staged` = Git `pre-commit` = Claude `Stop`)**: unified `_check_keyed_records` (for `--key`) and `immutable_row_hashes` (for unkeyed `--allow-row-delta > 0` + `--immutable`) guarantee identical PASS/BLOCK decisions across all 5 entrypoints, verified by an automated 18-scenario × 5-entrypoint differential test matrix.
+  - **Dynamic hook configuration**: installed Git `pre-commit` and Claude `Stop` hooks read `.diffseal.json` dynamically at runtime (never hardcoding default `--protect` at install time) and merge `.diffseal.json`, explicit CLI `--protect`, and manifest `protected_globs`, checking both working-tree and staged blobs via `git show :<path>`.
 - **Protected-path enforcement (`diff audit --protect ...`)**:
   - Runs with `git -c core.quotepath=false -M` (handles CJK/Unicode paths cleanly), checks **both** source and destination paths (catching deletions and `git mv` out of protected dirs), and inspects untracked files in protected dirs.
 
@@ -163,43 +167,60 @@ diffseal doctor
 
 ## Reproducible benchmark & memory complexity
 
-Measured on Apple Silicon macOS (Python 3.15, 20,000-row JSONL, 3 columns, `--min-len-ratio 0.85`, zero external dependencies):
+Measured on Apple Silicon macOS (Python 3.15, 20,000-row JSONL, 3 columns, `--min-len-ratio 0.85`, zero external dependencies; core runtime measured without `tracemalloc`, peak heap measured via `tracemalloc`):
 
-| Operation | Rows | Core Runtime | Wall Time | Peak Python Heap | Complexity |
+| Operation | Rows | Core Runtime | Wall Time | Peak Python Heap | Memory Complexity |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `seal` (streaming + 32-bucket histogram) | 20,000 | `116.2 ms` | `173.4 ms` | **`260.7 KiB`** | **O(columns)** |
-| `verify --manifest` (streaming) | 20,000 | `109.7 ms` | `164.1 ms` | O(columns) | **O(columns)** |
-| `data verify` (streaming ordered, clean) | 20,000 | `285.4 ms` | `345.5 ms` | **`294.3 KiB`** | **O(columns)** |
-| `data verify` (streaming, **all 20k rows failing**) | 20,000 | — | — | **`289.4 KiB`** | **O(columns)** |
-| `seal --key id` (strict per-key row seals) | 20,000 | `224.3 ms` | `290.5 ms` | `19.2 MiB` | **O(rows)** |
-| `verify --manifest` (strict keyed) | 20,000 | `280.8 ms` | `350.2 ms` | O(rows) | **O(rows)** |
-| `data verify --key id` (key-aligned) | 20,000 | `256.0 ms` | `316.4 ms` | O(rows) | **O(rows)** |
+| `seal` (streaming + bounded `len_hist`) | 20,000 | `146.9 ms` | `223.0 ms` | **`260.3 KiB`** | **`O(columns)`** |
+| `verify --manifest` (streaming) | 20,000 | `131.2 ms` | `210.3 ms` | **`154.4 KiB`** | **`O(columns)`** |
+| `data verify` (streaming ordered, clean) | 20,000 | `282.2 ms` | `345.5 ms` | **`288.7 KiB`** | **`O(columns)`** |
+| `data verify` (streaming, **all 20k rows failing**) | 20,000 | `272.9 ms` | `330.5 ms` | **`288.7 KiB`** | **`O(columns)`** |
+| `seal --key id` (strict per-key row seals) | 20,000 | `228.8 ms` | `306.7 ms` | `23.6 MiB` | **`O(rows)`** |
+| `verify --manifest` (strict keyed) | 20,000 | `318.5 ms` | `404.7 ms` | `40.1 MiB` | **`O(rows)`** |
+| `data verify --key id` (key-aligned) | 20,000 | `310.3 ms` | `404.8 ms` | `49.8 MiB` | **`O(rows)`** |
 
-Reproduce locally (tests + 20k benchmark):
+Reproduce all 37 tests (including the 18×5 cross-entrypoint differential matrix) and all 7 benchmark rows locally:
 
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py" -v
 bash tests/test_install.sh
-python3 -c '
-import json, tempfile, subprocess, sys, time
+python3 - <<'EOF'
+import json, subprocess, sys, tempfile, time, tracemalloc
 from pathlib import Path
+sys.path.insert(0, "skills/diffseal/scripts")
+import diffseal
+CLI = [sys.executable, "skills/diffseal/scripts/diffseal.py"]
+def bench(name, fn, args, cwd):
+    t0 = time.perf_counter(); fn(); core = (time.perf_counter() - t0) * 1000
+    t1 = time.perf_counter(); r = subprocess.run(CLI + args, cwd=str(cwd), capture_output=True); wall = (time.perf_counter() - t1) * 1000
+    tracemalloc.start(); fn(); _, pk = tracemalloc.get_traced_memory(); tracemalloc.stop()
+    pks = f"{pk/1024:.1f} KiB" if pk < 1048576 else f"{pk/1048576:.1f} MiB"
+    print(f"{name:42s} | rc={r.returncode} | core={core:6.1f} ms | wall={wall:6.1f} ms | peak={pks}")
 with tempfile.TemporaryDirectory() as td:
     p = Path(td)
     rows = [json.dumps({"id": f"r_{i:05d}", "seq": f"MKTVRQERLKSIVRILERSKEPVSG{i:05d}", "label": i % 3}) for i in range(20000)]
-    (p / "raw.jsonl").write_text("\n".join(rows) + "\n")
-    (p / "out.jsonl").write_text("\n".join(rows) + "\n")
-    t0 = time.perf_counter()
-    r = subprocess.run([sys.executable, "skills/diffseal/scripts/diffseal.py", "data", "verify", str(p/"raw.jsonl"), str(p/"out.jsonl"), "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85"], capture_output=True, text=True)
-    print(f"wall={(time.perf_counter()-t0)*1000:.1f}ms | {r.stdout.strip()}")
-'
+    bad = [json.dumps({"id": f"r_{i:05d}", "seq": "", "label": i % 3}) for i in range(20000)]
+    raw_p, out_p, bad_p, mu, mk = p/"raw.jsonl", p/"out.jsonl", p/"bad.jsonl", p/"mu.json", p/"mk.json"
+    raw_p.write_text("\n".join(rows)+"\n"); out_p.write_text("\n".join(rows)+"\n"); bad_p.write_text("\n".join(bad)+"\n")
+    bench("seal (streaming + len_hist)", lambda: diffseal.build_manifest([str(raw_p)], [], require_cols=["id","seq"], immutable_cols=["seq"], min_len_ratio=0.85), ["seal", str(raw_p), "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85", "--manifest", str(mu), "--force"], p)
+    bench("verify --manifest (streaming)", lambda: diffseal.verify_manifest(mu), ["verify", "--manifest", str(mu)], p)
+    bench("data verify (streaming ordered, clean)", lambda: diffseal.verify_datasets(raw_p, out_p, require_cols=["id","seq"], immutable_cols=["seq"], min_len_ratio=0.85), ["data", "verify", str(raw_p), str(out_p), "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85"], p)
+    bench("data verify (streaming, all 20k failing)", lambda: diffseal.verify_datasets(raw_p, bad_p, require_cols=["id","seq"], immutable_cols=["seq"], min_len_ratio=0.85), ["data", "verify", str(raw_p), str(bad_p), "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85"], p)
+    bench("seal --key id (strict keyed)", lambda: diffseal.build_manifest([str(raw_p)], [], key_col="id", require_cols=["id","seq"], immutable_cols=["seq"], min_len_ratio=0.85), ["seal", str(raw_p), "--key", "id", "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85", "--manifest", str(mk), "--force"], p)
+    bench("verify --manifest (strict keyed)", lambda: diffseal.verify_manifest(mk), ["verify", "--manifest", str(mk)], p)
+    bench("data verify --key id (key-aligned)", lambda: diffseal.verify_datasets(raw_p, out_p, key_col="id", require_cols=["id","seq"], immutable_cols=["seq"], min_len_ratio=0.85), ["data", "verify", str(raw_p), str(out_p), "--key", "id", "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85"], p)
+EOF
 ```
 
 ---
 
 ## Boundaries
 
-- **Structural & cryptographic, not semantic**: `diffseal` guarantees unlocked mutable columns weren't emptied, truncated, or swapped, but does not judge subjective prose quality or subtle logic bugs inside allowed code edits.
-- **Heuristic diff scanner**: `diff audit`'s test-weakening checks operate on unified diffs without a full multi-language AST parser; unusual formatting or semantically tautological rewrites (`assert True`) should be caught by pairing `diffseal` with real CI and coverage gates.
+- **Unkeyed streaming histogram quantization margin**: unkeyed `seal` / `verify --manifest` uses a fixed ~1.12× logarithmic bucket histogram (`O(columns)` memory) with **zero false positives** for any edit satisfying `out_len / raw_len >= min_len_ratio`. It guarantees catching masked truncations below `min_len_ratio / 1.12` (e.g., `< 75.9%` at `min_len_ratio=0.85`) and any drop below `min_len`; for exact per-row boundary enforcement between `75.9%` and `85%` when masked by pre-existing shorter rows, use `--key <col>`.
+- **Unkeyed row deletion with pre-existing empties**: without `--key`, deleting a row that was already empty while emptying one surviving row leaves the column's empty count unchanged; use `--key <col>` for exact per-row identity tracking under `--allow-row-delta > 0`.
+- **Single-file JSON arrays**: Python stdlib `json.loads` loads top-level `[...]` JSON arrays into memory (`O(rows)`); use JSONL, CSV, or TSV for constant-memory streaming on large datasets.
+- **Structural & cryptographic, not semantic**: `diffseal` guarantees fields weren't silently emptied, truncated, type-coerced, or swapped, but does not judge subjective prose quality or subtle logic bugs inside allowed code edits.
+- **Heuristic diff scanner**: `diff audit`'s test-weakening checks operate on unified diffs without a full multi-language AST parser; semantically tautological rewrites (`assert True`) should be caught by pairing `diffseal` with real CI and coverage gates.
 - **Not an OS sandbox**: an agent with unrestricted shell write permissions in the same workspace could modify local hooks or files unless `diffseal verify` and `diffseal diff audit` also run in an external CI or user-controlled hook. See [SECURITY.md](SECURITY.md).
 
 ## License

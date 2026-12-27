@@ -17,7 +17,7 @@ fi
 # 2. Symlink install and CLI execution
 bash "${REPO_DIR}/install.sh" --target agents
 test -L "${HOME}/.agents/skills/diffseal"
-python3 "${HOME}/.agents/skills/diffseal/scripts/diffseal.py" --version | grep -q "diffseal 1.2.0"
+python3 "${HOME}/.agents/skills/diffseal/scripts/diffseal.py" --version | grep -q "diffseal 1.3.0"
 
 # 3. Conflict refusal when replacing symlink with --copy without --backup
 if bash "${REPO_DIR}/install.sh" --target agents --copy 2>/dev/null; then
