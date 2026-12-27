@@ -26,7 +26,7 @@ If installed via `pip` / `uv`, `diffseal` is also available directly on `PATH`. 
 
 ### 1. Direct before/after dataset check (no manifest needed)
 
-Use after any batch transform on JSONL, JSON arrays, CSV, or TSV (supports nested dot-paths such as `messages.1.content`, preserves JSON types `1 != "1"`, and streams ordered files in O(1) RAM):
+Use after any batch transform on JSONL, JSON arrays, CSV, or TSV (supports nested dot-paths such as `messages.1.content`, preserves JSON types `1 != "1"`, and streams ordered exact checks in O(columns) RAM):
 
 ```bash
 python3 "$CLI" data verify raw.jsonl out.jsonl \
@@ -38,9 +38,9 @@ python3 "$CLI" data verify raw.jsonl out.jsonl \
 ```
 
 Useful flags:
-- `--key <col>` aligns rows by primary key (detects duplicate/missing/added keys, cross-row swaps, and per-row truncation even after shuffling or bounded filtering).
+- `--key <col>` aligns rows by primary key across BOTH `data verify` and `seal`/`verify` (detects duplicate/dropped/added keys, cross-row swaps, and exact per-row truncation even under `--allow-row-delta` filtering or shuffling).
 - `--ignore-order` compares immutable columns as multisets **plus a joint per-row tuple SHA-256** across all `--immutable` columns.
-- `--allow-row-delta N` bounds intentional filtering without triggering false-positive empty or placeholder errors.
+- `--allow-row-delta N` allows up to `N` legitimate row deletions while keeping all retained rows' immutable fields verified and preserving exact per-row length checks when row counts are unchanged.
 
 ### 2. Seal before work, verify after work (working tree or Git index)
 
@@ -73,7 +73,7 @@ Checks BOTH source and destination paths (catching deletions, CJK paths, renames
 ### 4. Wire up persistent hooks
 
 ```bash
-python3 "$CLI" hook print --target claude     # Official Claude Code Stop hook (exits 2 + stderr to block, honors stop_hook_active)
+python3 "$CLI" hook print --target claude     # Official Claude Code Stop hook (checks worktree + staged diff + staged & worktree manifest + sealed protected dirs)
 python3 "$CLI" hook print --target agents-md  # AGENTS.md / CLAUDE.md rules
 python3 "$CLI" hook install --target git --dry-run
 ```

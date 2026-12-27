@@ -50,31 +50,46 @@ diffseal --version
 
 ---
 
-## Observed CLI output
+## Observed CLI output (v1.2.0)
 
-Testing a 1,000-row SFT JSONL dataset where 47 rows had `wild_type_seq` and `mutant_seq` silently emptied:
+Testing a 1,000-row SFT JSONL dataset where 47 rows (`mut_00418`–`mut_00464`) had `wild_type_seq` and `mutant_seq` silently emptied:
 
 ```text
 $ diffseal data verify raw_sft.jsonl out_clean.jsonl \
     --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=52c8df4bbf11 · 8.0 ms
+[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=a690ca508819 · 13.8 ms
 
 $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
     --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[BLOCKED · EXIT 1] 3 violation(s) caught · 6.9 ms:
-  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
-  - [SILENT_EMPTY_FIELD] mutant_seq: 47 row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
-  - [HASH_MISMATCH] HASH_MISMATCH(wild_type_seq): 52c8df4bbf11 != 74c4f3a0dedd
+[BLOCKED · EXIT 1] 3 violation(s) caught · 12.4 ms:
+  - [SILENT_EMPTY_FIELD] mutant_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
+  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
+  - [ROW_LINKAGE_MISMATCH] wild_type_seq: immutable value changed/swapped on 47 keyed row(s) (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
+```
+
+Ordered mode (without `--key`, O(columns) streaming):
+
+```text
+$ diffseal data verify raw_sft.jsonl out_clean.jsonl \
+    --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
+[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=8b6f4ab4dc1d · 9.5 ms
+
+$ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
+    --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
+[BLOCKED · EXIT 1] 3 violation(s) caught · 10.9 ms:
+  - [SILENT_EMPTY_FIELD] mutant_seq: 47 required row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
+  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 required row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
+  - [HASH_MISMATCH] HASH_MISMATCH(wild_type_seq): 8b6f4ab4dc1d != b3dfcee2d161
 ```
 
 ### Exit code contract
 
 | Command | `0` | `1` | `2` |
 | --- | --- | --- | --- |
-| Standard CLI (`data verify`, `seal`, `verify`, `diff audit`, `doctor`) | Verified intact | Tampering / invariant violation blocked | Usage, invalid config/manifest, unknown column, malformed CSV, or I/O error |
+| Standard CLI (`data verify`, `seal`, `verify`, `diff audit`, `doctor`) | Verified intact | Tampering / invariant violation blocked | Usage, invalid CLI arg/config/manifest, unknown column, empty seal target, malformed CSV, or I/O error |
 | `hook claude-stop` (official Claude Code Stop protocol) | Allow Stop (clean or `stop_hook_active` loop guard) | — | Block Stop + feed violation summary on `stderr` back to Claude |
 
-Every standard command supports `--json` for structured machine parsing (including exit-2 error payloads).
+Every standard command supports `--json` for structured machine parsing (including invalid CLI flags and exit-2 error payloads).
 
 ---
 
@@ -92,17 +107,18 @@ Every standard command supports `--json` for structured machine parsing (includi
   - `SILENT_TRUNCATION`: catches per-row length collapse (`--min-len-ratio`), using sorted length distributions / `min_len` / `p10_len` so a shrinking row cannot be hidden by another row growing.
   - `HASH_MISMATCH` & `ROW_LINKAGE_MISMATCH`: **type-preserving SHA-256** (`1 != "1"`, `True != "true"`, `None != ""`, `1 != 1.0`). Use `--key <col>` for primary-key alignment, uniqueness (`DUPLICATE_KEY`), and key-bound hashing, or `--ignore-order` with automatic joint-tuple hashing across all `--immutable` columns.
 - **Cryptographic seal manifests (`seal` / `verify`)**:
-  - Stores schema-validated `.diffseal/manifest.json` (empty `{}` or zero-target manifests are rejected with `EXIT 2`; existing / `--readonly` `0444` manifests refuse overwrite unless `--force` is passed).
-  - **`verify --staged`** reads exact blobs from the **Git staging index (`git show :<path>`)**, eliminating working-tree vs staged-commit mismatch!
+  - Stores deep-validated `.diffseal/manifest.json` (`schema_version: 2`, verifying every declared immutable column hash and `keyed_rows`; empty `{}` or zero-file directory seals fail with `EXIT 2`; existing / `--readonly` `0444` manifests refuse overwrite unless `--force` is passed). Legacy `schema_version: 1` manifests from v1.0.0 remain verifiable with a deprecation warning.
+  - **Unified `--key` + `--allow-row-delta` + `--immutable` semantics**: `data verify` and `manifest verify` share the same per-key engine — up to `N` legitimate row deletions are allowed, newly invented keys (`KEYS_ADDED`) or mass key replacement are blocked, and every retained key is verified per-row for exact immutable hashes and `--min-len-ratio` truncation.
+  - **Unified Git & Claude hooks**: `verify --staged`, `hook pre-commit`, and `hook claude-stop` share one verification engine that merges `protected_globs` from `.diffseal/manifest.json`, `.diffseal.json`, and CLI flags, blocking new files inside custom sealed directories and checking staged blobs via `git show :<path>`.
 - **Protected-path enforcement (`diff audit --protect ...`)**:
   - Runs with `git -c core.quotepath=false -M` (handles CJK/Unicode paths cleanly), checks **both** source and destination paths (catching deletions and `git mv` out of protected dirs), and inspects untracked files in protected dirs.
 
 ### 2. Heuristic checks (signal-based diff scanner)
 
 - **`diff audit` test-weakening scanner** (enabled by default on test files; disable with `--no-test-scan`):
-  - `TEST_SKIP_INTRODUCED`: net newly added `@pytest.mark.skip`, `@pytest.mark.xfail`, `unittest.skip`, `it.skip(`, `xit(`, `t.Skip(`, `#[ignore]` (ignores comment-only lines and moving an existing skip decorator).
+  - `TEST_SKIP_INTRODUCED`: net newly added `@pytest.mark.skip`, `@pytest.mark.xfail`, `unittest.skip`, `it.skip(`, `xit(`, `t.Skip(`, `#[ignore]` (ignores comment-only lines without misclassifying Rust `#[ignore]` attributes, and ignores moving an existing skip decorator).
   - `ASSERTIONS_REDUCED` & `ASSERTION_COMMENTED_OUT`: net decrease in `assert` / `expect(` / `assert_eq!` or newly commented-out assertions.
-  - `EXCEPTION_SWALLOWED`: single-line and **multiline** Python `except ...:\n    pass` / `...` and JS/TS `} catch (e) {\n}`.
+  - `EXCEPTION_SWALLOWED`: single-line (`try { run(); } catch {}`, `except: pass`) and **multiline** Python `except ...:\n    pass` / `...` and JS/TS `} catch (e) {\n}`.
 
 ---
 
@@ -145,22 +161,37 @@ diffseal doctor
 
 ---
 
-## Reproducible benchmark
+## Reproducible benchmark & memory complexity
 
-Measured on Apple Silicon macOS (Python 3.15, 20,000-row JSONL, 3 columns, zero external dependencies):
+Measured on Apple Silicon macOS (Python 3.15, 20,000-row JSONL, 3 columns, `--min-len-ratio 0.85`, zero external dependencies):
 
-| Operation | Rows | Core Runtime | Wall Time | Peak Python Heap RAM |
-| --- | ---: | ---: | ---: | ---: |
-| `seal` (streaming) | 20,000 | `97.0 ms` | `145.3 ms` | **`259.5 KiB`** |
-| `verify --manifest` | 20,000 | `101.1 ms` | `160.4 ms` | streaming |
-| `data verify` (streaming ordered) | 20,000 | `134.1 ms` | `179.7 ms` | **`295.7 KiB`** |
-| `data verify --key id` (key-aligned) | 20,000 | `139.2 ms` | `188.3 ms` | indexed |
+| Operation | Rows | Core Runtime | Wall Time | Peak Python Heap | Complexity |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `seal` (streaming + 32-bucket histogram) | 20,000 | `116.2 ms` | `173.4 ms` | **`260.7 KiB`** | **O(columns)** |
+| `verify --manifest` (streaming) | 20,000 | `109.7 ms` | `164.1 ms` | O(columns) | **O(columns)** |
+| `data verify` (streaming ordered, clean) | 20,000 | `285.4 ms` | `345.5 ms` | **`294.3 KiB`** | **O(columns)** |
+| `data verify` (streaming, **all 20k rows failing**) | 20,000 | — | — | **`289.4 KiB`** | **O(columns)** |
+| `seal --key id` (strict per-key row seals) | 20,000 | `224.3 ms` | `290.5 ms` | `19.2 MiB` | **O(rows)** |
+| `verify --manifest` (strict keyed) | 20,000 | `280.8 ms` | `350.2 ms` | O(rows) | **O(rows)** |
+| `data verify --key id` (key-aligned) | 20,000 | `256.0 ms` | `316.4 ms` | O(rows) | **O(rows)** |
 
-Reproduce locally:
+Reproduce locally (tests + 20k benchmark):
 
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py" -v
 bash tests/test_install.sh
+python3 -c '
+import json, tempfile, subprocess, sys, time
+from pathlib import Path
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td)
+    rows = [json.dumps({"id": f"r_{i:05d}", "seq": f"MKTVRQERLKSIVRILERSKEPVSG{i:05d}", "label": i % 3}) for i in range(20000)]
+    (p / "raw.jsonl").write_text("\n".join(rows) + "\n")
+    (p / "out.jsonl").write_text("\n".join(rows) + "\n")
+    t0 = time.perf_counter()
+    r = subprocess.run([sys.executable, "skills/diffseal/scripts/diffseal.py", "data", "verify", str(p/"raw.jsonl"), str(p/"out.jsonl"), "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85"], capture_output=True, text=True)
+    print(f"wall={(time.perf_counter()-t0)*1000:.1f}ms | {r.stdout.strip()}")
+'
 ```
 
 ---

@@ -50,31 +50,46 @@ diffseal --version
 
 ---
 
-## 本机实测输出
+## 本机实测输出（v1.2.0）
 
-对 1,000 条 SFT JSONL 数据集（其中 47 条的 `wild_type_seq` 和 `mutant_seq` 被静默清空）实测：
+对 1,000 条 SFT JSONL 数据集（其中 47 条 `mut_00418`–`mut_00464` 的 `wild_type_seq` 和 `mutant_seq` 被静默清空）实测：
 
 ```text
 $ diffseal data verify raw_sft.jsonl out_clean.jsonl \
     --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=52c8df4bbf11 · 8.0 ms
+[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=a690ca508819 · 13.8 ms
 
 $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
     --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[BLOCKED · EXIT 1] 3 violation(s) caught · 6.9 ms:
-  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
-  - [SILENT_EMPTY_FIELD] mutant_seq: 47 row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
-  - [HASH_MISMATCH] HASH_MISMATCH(wild_type_seq): 52c8df4bbf11 != 74c4f3a0dedd
+[BLOCKED · EXIT 1] 3 violation(s) caught · 12.4 ms:
+  - [SILENT_EMPTY_FIELD] mutant_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
+  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
+  - [ROW_LINKAGE_MISMATCH] wild_type_seq: immutable value changed/swapped on 47 keyed row(s) (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
+```
+
+有序流式模式（不传 `--key`，O(columns) 内存）：
+
+```text
+$ diffseal data verify raw_sft.jsonl out_clean.jsonl \
+    --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
+[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=8b6f4ab4dc1d · 9.5 ms
+
+$ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
+    --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
+[BLOCKED · EXIT 1] 3 violation(s) caught · 10.9 ms:
+  - [SILENT_EMPTY_FIELD] mutant_seq: 47 required row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
+  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 required row(s) silently emptied (e.g. #418, #419, #420, #421, #422)
+  - [HASH_MISMATCH] HASH_MISMATCH(wild_type_seq): 8b6f4ab4dc1d != b3dfcee2d161
 ```
 
 ### 退出码协议
 
 | 命令 | `0` | `1` | `2` |
 | --- | --- | --- | --- |
-| 标准命令（`data verify` / `seal` / `verify` / `diff audit` / `doctor`） | 核验通过 | 拦截到静默篡改或不变量违背 | 参数错误、空/非法清单、列名拼错、畸形 CSV 或 I/O 错误 |
+| 标准命令（`data verify` / `seal` / `verify` / `diff audit` / `doctor`） | 核验通过 | 拦截到静默篡改或不变量违背 | 参数非法、空/非法清单、空目录封条、列名拼错、畸形 CSV 或 I/O 错误 |
 | `hook claude-stop`（Claude Code 官方 Stop 协议） | 允许结束（核验通过或触发 `stop_hook_active` 防死循环） | — | 阻断结束并通过 `stderr` 把违规明细反馈给 Claude |
 
-所有标准命令均支持 `--json` 结构化输出（包括退出码 `2` 的错误体）。
+所有标准命令均支持 `--json` 结构化输出（包括非法 CLI 参数与退出码 `2` 的错误体）。
 
 ---
 
@@ -92,17 +107,18 @@ $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
   - `SILENT_TRUNCATION`：通过逐行、排序长度分布、`min_len` 与 `p10_len` 联合检测，单行截断不会被其他行变长掩盖。
   - `HASH_MISMATCH` 与 `ROW_LINKAGE_MISMATCH`：**保留数据类型的 SHA-256**（严格区分 `1` vs `"1"`、`True` vs `"true"`、`None` vs `""`、`1` vs `1.0`）；支持 `--key <列>` 主键对齐、唯一性校验（`DUPLICATE_KEY`）与行级绑定，无主键 `--ignore-order` 时自动计算多不可变列联合元组哈希防止跨行错配。
 - **密码学封条清单（`seal` / `verify`）**：
-  - 严格校验 `.diffseal/manifest.json` 结构（拒绝 `{}` 或零目标空清单）；覆盖已有或 `--readonly`（`0444`）封条必须显式传 `--force`。
-  - **`verify --staged`** 直接读取 **Git 暂存区（`git show :<path>`）** 即将提交的精确字节，彻底堵住“暂存脏数据 + 工作区还原干净”绕过提交的漏洞。
+  - 深度校验 `.diffseal/manifest.json`（校验每个不可变列哈希、`keyed_rows` 和受保护文件哈希；拒绝 `{}` 或空目录封条；覆盖已有或 `--readonly` `0444` 封条必须显式传 `--force`）。v1.0.0 旧版 `schema_version: 1` 封条保持只读兼容核验并输出迁移提示。
+  - **统一 `--key` + `--allow-row-delta` + `--immutable` 语义**：`data verify` 与 `manifest verify` 共用同一逐键引擎——允许最多 `N` 条合法删行，严禁替换或新增未知主键（`KEYS_ADDED`），并对所有保留行逐行核验不可变哈希与 `--min-len-ratio` 截断。
+  - **统一 Git 与 Claude 钩子**：`verify --staged`、`hook pre-commit`、`hook claude-stop` 共用统一验证路径，自动合并 `.diffseal/manifest.json` 的 `protected_globs`、`.diffseal.json` 与 CLI `--protect`，同时拦截自定义保护目录内新建文件，并在 Claude Stop 中同时核验工作区与暂存区封条。
 - **受保护路径审计（`diff audit --protect ...`）**：
   - 强制开启 `git -c core.quotepath=false -M`，正确识别中文路径、删除文件、移出受保护目录的重命名（`a_path` 与 `b_path` 双侧核验）以及受保护目录内的新增未跟踪文件。
 
 ### 2. 启发式检测（基于 Diff 文本规则）
 
 - **`diff audit` 测试弱化扫描**（默认作用于测试文件，可用 `--no-test-scan` 关闭）：
-  - `TEST_SKIP_INTRODUCED`：净新增的 `@pytest.mark.skip`、`@pytest.mark.xfail`、`unittest.skip`、`it.skip(`、`xit(`、`t.Skip(`、`#[ignore]`（自动忽略纯注释行，移动已有 skip 不误报）。
+  - `TEST_SKIP_INTRODUCED`：净新增的 `@pytest.mark.skip`、`@pytest.mark.xfail`、`unittest.skip`、`it.skip(`、`xit(`、`t.Skip(`、`#[ignore]`（忽略纯注释行但不误伤 Rust `#[ignore]` 属性，移动已有 skip 不误报）。
   - `ASSERTIONS_REDUCED` 与 `ASSERTION_COMMENTED_OUT`：断言净减少或新增注释掉的断言行。
-  - `EXCEPTION_SWALLOWED`：单行及**多行** Python `except ...:\n    pass` / `...` 与 JS/TS `} catch (e) {\n}`。
+  - `EXCEPTION_SWALLOWED`：单行（含 `try { run(); } catch {}`、`except: pass`）及**多行** Python `except ...:\n    pass` / `...` 与 JS/TS `} catch (e) {\n}`。
 
 ---
 
@@ -145,22 +161,37 @@ diffseal doctor
 
 ---
 
-## 可复现性能基准
+## 可复现性能基准与内存复杂度
 
-本机 Apple Silicon macOS（Python 3.15，20,000 行 3 列 JSONL，纯标准库零依赖）实测：
+本机 Apple Silicon macOS（Python 3.15，20,000 行 3 列 JSONL，`--min-len-ratio 0.85`，纯标准库零依赖）实测：
 
-| 操作 | 数据规模 | 核心耗时 | 进程总耗时 | Python 堆峰值内存 |
-| --- | ---: | ---: | ---: | ---: |
-| `seal`（流式） | 20,000 行 | `97.0 ms` | `145.3 ms` | **`259.5 KiB`** |
-| `verify --manifest` | 20,000 行 | `101.1 ms` | `160.4 ms` | 流式 O(1) |
-| `data verify`（流式有序） | 20,000 行 | `134.1 ms` | `179.7 ms` | **`295.7 KiB`** |
-| `data verify --key id`（主键对齐） | 20,000 行 | `139.2 ms` | `188.3 ms` | 主键索引 |
+| 操作 | 数据规模 | 核心耗时 | 进程总耗时 | Python 堆峰值内存 | 内存复杂度 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `seal`（流式 + 32 桶直方图） | 20,000 行 | `116.2 ms` | `173.4 ms` | **`260.7 KiB`** | **O(columns)** |
+| `verify --manifest`（流式） | 20,000 行 | `109.7 ms` | `164.1 ms` | O(columns) | **O(columns)** |
+| `data verify`（流式有序 · 干净） | 20,000 行 | `285.4 ms` | `345.5 ms` | **`294.3 KiB`** | **O(columns)** |
+| `data verify`（流式 · **2 万行全违规**） | 20,000 行 | — | — | **`289.4 KiB`** | **O(columns)** |
+| `seal --key id`（严格逐键封条） | 20,000 行 | `224.3 ms` | `290.5 ms` | `19.2 MiB` | **O(rows)** |
+| `verify --manifest`（严格逐键） | 20,000 行 | `280.8 ms` | `350.2 ms` | O(rows) | **O(rows)** |
+| `data verify --key id`（主键对齐） | 20,000 行 | `256.0 ms` | `316.4 ms` | O(rows) | **O(rows)** |
 
-运行全部 20 项回归与真实 Git 提交集成测试：
+运行全部 30 项回归测试与 20,000 行可复现基准：
 
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py" -v
 bash tests/test_install.sh
+python3 -c '
+import json, tempfile, subprocess, sys, time
+from pathlib import Path
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td)
+    rows = [json.dumps({"id": f"r_{i:05d}", "seq": f"MKTVRQERLKSIVRILERSKEPVSG{i:05d}", "label": i % 3}) for i in range(20000)]
+    (p / "raw.jsonl").write_text("\n".join(rows) + "\n")
+    (p / "out.jsonl").write_text("\n".join(rows) + "\n")
+    t0 = time.perf_counter()
+    r = subprocess.run([sys.executable, "skills/diffseal/scripts/diffseal.py", "data", "verify", str(p/"raw.jsonl"), str(p/"out.jsonl"), "--require", "id,seq", "--immutable", "seq", "--min-len-ratio", "0.85"], capture_output=True, text=True)
+    print(f"wall={(time.perf_counter()-t0)*1000:.1f}ms | {r.stdout.strip()}")
+'
 ```
 
 ---

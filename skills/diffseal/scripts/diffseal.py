@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 diffseal — Zero-dependency deterministic guardrails that catch silent AI-agent
-data stripping, placeholder redaction, truncation, unauthorized file edits,
-and test weakening.
+data stripping, placeholder redaction, truncation, type coercion, cross-row
+permutation, unauthorized protected-path edits, and test weakening.
 
 Python 3.9+ standard library only. Offline. Zero telemetry.
 Exit codes (standard CLI commands):
@@ -33,16 +33,19 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 DEFAULT_MANIFEST = ".diffseal/manifest.json"
 DEFAULT_CONFIG = ".diffseal.json"
+DEFAULT_PROTECT = ("tests/", "eval/", "data/raw/")
 SUPPORTED_DATA_EXTS = {".jsonl", ".ndjson", ".json", ".csv", ".tsv"}
+MAX_SAMPLE_ITEMS = 5
 
 _CSV_EXTRA_KEY = "__DIFFSEAL_CSV_EXTRA__"
 _CSV_MISSING_VAL = "__DIFFSEAL_CSV_MISSING__"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Placeholder tokens commonly injected when an overly cautious model silently strips data.
 DEFAULT_PLACEHOLDERS = (
@@ -77,7 +80,8 @@ TEST_FILE_PATTERNS = (
 
 TEST_DIR_MARKERS = ("tests/", "test/", "__tests__/", "eval/", "evals/")
 
-COMMENT_LINE_PATTERN = re.compile(r"^\s*(#|//|/\*|\*)")
+# P1-1: Negative lookahead (?!\[) so Rust attributes like #[ignore] are NEVER skipped as comments!
+COMMENT_LINE_PATTERN = re.compile(r"^\s*(#(?!\[)|//|/\*|\*)")
 
 SKIP_PATTERNS = (
     (re.compile(r"@pytest\.mark\.(skip|skipif|xfail)\b"), "pytest skip/xfail decorator"),
@@ -97,15 +101,16 @@ COMMENTED_ASSERT_PATTERN = re.compile(
     r"^\s*(#|//)\s*(assert\b|self\.assert[A-Z]\w*\s*\(|expect\s*\(|assert_(eq|ne)?!\s*\()"
 )
 
+# P1-1: Covers single-line `try { run(); } catch {}`, `} catch (e) {}`, `catch {}`, and Python `except: pass`
 SWALLOW_SINGLE_PATTERNS = (
     (re.compile(r"^\s*except(?:\s+(?:BaseException|Exception)(?:\s+as\s+\w+)?)?\s*:\s*(?:pass|\.\.\.)\s*(#.*)?$"), "bare except: pass"),
-    (re.compile(r"^\s*(?:\}\s*)?catch\s*(?:\([^)]*\))?\s*\{\s*\}\s*(//.*)?$"), "empty catch {}"),
+    (re.compile(r"(?:^\s*(?:\}\s*)?|\btry\s*\{[^}]*\}\s*)catch\s*(?:\([^)]*\))?\s*\{\s*\}\s*;?\s*(//.*)?$"), "empty catch {}"),
 )
 
 PY_EXCEPT_HEAD = re.compile(r"^\s*except(?:\s+(?:BaseException|Exception)(?:\s+as\s+\w+)?)?\s*:\s*(#.*)?$")
 PY_PASS_ONLY = re.compile(r"^\s*(?:pass|\.\.\.)\s*(#.*)?$")
-JS_CATCH_OPEN = re.compile(r"^\s*(?:\}\s*)?catch\s*(?:\([^)]*\))?\s*\{\s*(//.*)?$")
-JS_BRACE_CLOSE = re.compile(r"^\s*\}\s*(//.*)?$")
+JS_CATCH_OPEN = re.compile(r"(?:^\s*(?:\}\s*)?|\btry\s*\{[^}]*\}\s*)catch\s*(?:\([^)]*\))?\s*\{\s*(//.*)?$")
+JS_BRACE_CLOSE = re.compile(r"^\s*\}\s*;?\s*(//.*)?$")
 
 ALLOWED_CONFIG_KEYS = {
     "manifest",
@@ -121,7 +126,14 @@ ALLOWED_CONFIG_KEYS = {
 
 
 class DiffSealError(Exception):
-    """Configuration, schema, or I/O error mapped to exit code 2."""
+    """Configuration, schema, CLI argument, or I/O error mapped to exit code 2."""
+
+
+class JsonFriendlyArgumentParser(argparse.ArgumentParser):
+    """Raises DiffSealError on parse errors so --json callers always receive valid JSON + exit 2."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise DiffSealError(message)
 
 
 def utc_now_iso() -> str:
@@ -141,20 +153,31 @@ def sha256_file(path: Path) -> str:
 
 
 def parse_csv_list(raw: Optional[Any]) -> List[str]:
-    if not raw:
+    if raw is None or raw == "":
         return []
     if isinstance(raw, list):
-        return [str(x).strip() for x in raw if str(x).strip()]
-    return [item.strip() for item in str(raw).split(",") if item.strip()]
+        out: List[str] = []
+        for x in raw:
+            if not isinstance(x, str):
+                raise DiffSealError(f"Expected string list element, got {type(x).__name__}")
+            s = x.strip()
+            if s:
+                out.append(s)
+        return out
+    if isinstance(raw, str):
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    raise DiffSealError(f"Expected string or list of strings, got {type(raw).__name__}")
 
 
-def validate_numeric_args(min_len_ratio: float, allow_row_delta: int) -> None:
-    if not isinstance(min_len_ratio, (int, float)) or not math.isfinite(min_len_ratio):
-        raise DiffSealError(f"Invalid --min-len-ratio: {min_len_ratio!r} (must be a finite number in [0.0, 1.0])")
-    if min_len_ratio < 0.0 or min_len_ratio > 1.0:
-        raise DiffSealError(f"Invalid --min-len-ratio: {min_len_ratio} (must be between 0.0 and 1.0)")
-    if not isinstance(allow_row_delta, int) or isinstance(allow_row_delta, bool) or allow_row_delta < 0:
-        raise DiffSealError(f"Invalid --allow-row-delta: {allow_row_delta!r} (must be an integer >= 0)")
+def validate_numeric_args(min_len_ratio: Any, allow_row_delta: Any) -> Tuple[float, int]:
+    if isinstance(min_len_ratio, bool) or not isinstance(min_len_ratio, (int, float)) or not math.isfinite(min_len_ratio):
+        raise DiffSealError(f"Invalid min_len_ratio: {min_len_ratio!r} (must be a finite number in [0.0, 1.0])")
+    f_ratio = float(min_len_ratio)
+    if f_ratio < 0.0 or f_ratio > 1.0:
+        raise DiffSealError(f"Invalid min_len_ratio: {f_ratio} (must be between 0.0 and 1.0)")
+    if isinstance(allow_row_delta, bool) or not isinstance(allow_row_delta, int) or allow_row_delta < 0:
+        raise DiffSealError(f"Invalid allow_row_delta: {allow_row_delta!r} (must be an integer >= 0)")
+    return f_ratio, allow_row_delta
 
 
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -172,6 +195,20 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     unknown = sorted(set(raw.keys()) - ALLOWED_CONFIG_KEYS)
     if unknown:
         raise DiffSealError(f"Unknown key(s) in '{path}': {', '.join(unknown)}")
+
+    # P1-2: Strict type validation on every config field (never raise raw ValueError/TypeError!)
+    if "manifest" in raw and (not isinstance(raw["manifest"], str) or not raw["manifest"].strip()):
+        raise DiffSealError(f"Config '{path}': 'manifest' must be a non-empty string")
+    if "key" in raw and raw["key"] is not None and (not isinstance(raw["key"], str) or not raw["key"].strip()):
+        raise DiffSealError(f"Config '{path}': 'key' must be a non-empty string or null")
+    for list_k in ("protect", "require", "immutable"):
+        if list_k in raw:
+            parse_csv_list(raw[list_k])
+    for bool_k in ("ignore_order", "scan_tests"):
+        if bool_k in raw and not isinstance(raw[bool_k], bool):
+            raise DiffSealError(f"Config '{path}': '{bool_k}' must be a boolean")
+    if "min_len_ratio" in raw or "allow_row_delta" in raw:
+        validate_numeric_args(raw.get("min_len_ratio", 0.0), raw.get("allow_row_delta", 0))
     return raw
 
 
@@ -190,6 +227,20 @@ def detect_data_format(path: Path, explicit: Optional[str] = None) -> str:
     raise DiffSealError(
         f"Cannot infer dataset format for '{path}'. Supported extensions: {', '.join(sorted(SUPPORTED_DATA_EXTS))} (or pass --format)."
     )
+
+
+def _iter_csv_reader(fh: Any, delim: str, source_name: str, fmt_name: str) -> Iterator[Dict[str, Any]]:
+    reader = csv.DictReader(fh, delimiter=delim, restkey=_CSV_EXTRA_KEY, restval=_CSV_MISSING_VAL)
+    if not reader.fieldnames or any(f is None or not str(f).strip() for f in reader.fieldnames):
+        raise DiffSealError(f"{source_name}: missing or empty {fmt_name.upper()} header column")
+    if len(set(reader.fieldnames)) != len(reader.fieldnames):
+        raise DiffSealError(f"{source_name}: duplicate {fmt_name.upper()} header column names")
+    for lineno, row in enumerate(reader, 2):
+        if _CSV_EXTRA_KEY in row:
+            raise DiffSealError(f"{source_name}:{lineno}: malformed {fmt_name.upper()} row (too many columns)")
+        if any(v == _CSV_MISSING_VAL for v in row.values()):
+            raise DiffSealError(f"{source_name}:{lineno}: malformed {fmt_name.upper()} row (too few columns)")
+        yield dict(row)
 
 
 def iter_records_from_text(text: str, source_name: str, resolved: str) -> Iterator[Dict[str, Any]]:
@@ -212,23 +263,7 @@ def iter_records_from_text(text: str, source_name: str, resolved: str) -> Iterat
                 yield item
             return
         if resolved in ("csv", "tsv"):
-            delim = "\t" if resolved == "tsv" else ","
-            reader = csv.DictReader(
-                io.StringIO(text),
-                delimiter=delim,
-                restkey=_CSV_EXTRA_KEY,
-                restval=_CSV_MISSING_VAL,
-            )
-            if not reader.fieldnames or any(f is None or not str(f).strip() for f in reader.fieldnames):
-                raise DiffSealError(f"{source_name}: missing or empty CSV/TSV header column")
-            if len(set(reader.fieldnames)) != len(reader.fieldnames):
-                raise DiffSealError(f"{source_name}: duplicate CSV/TSV header column names")
-            for lineno, row in enumerate(reader, 2):
-                if _CSV_EXTRA_KEY in row:
-                    raise DiffSealError(f"{source_name}:{lineno}: malformed {resolved.upper()} row (too many columns)")
-                if any(v == _CSV_MISSING_VAL for v in row.values()):
-                    raise DiffSealError(f"{source_name}:{lineno}: malformed {resolved.upper()} row (too few columns)")
-                yield dict(row)
+            yield from _iter_csv_reader(io.StringIO(text), "\t" if resolved == "tsv" else ",", source_name, resolved)
             return
     except DiffSealError:
         raise
@@ -264,24 +299,8 @@ def iter_records(path: Path, fmt: Optional[str] = None) -> Tuple[str, Iterator[D
                     yield item
                 return
             if resolved in ("csv", "tsv"):
-                delim = "\t" if resolved == "tsv" else ","
                 with path.open("r", encoding="utf-8", newline="") as fh:
-                    reader = csv.DictReader(
-                        fh,
-                        delimiter=delim,
-                        restkey=_CSV_EXTRA_KEY,
-                        restval=_CSV_MISSING_VAL,
-                    )
-                    if not reader.fieldnames or any(f is None or not str(f).strip() for f in reader.fieldnames):
-                        raise DiffSealError(f"{path}: missing or empty CSV/TSV header column")
-                    if len(set(reader.fieldnames)) != len(reader.fieldnames):
-                        raise DiffSealError(f"{path}: duplicate CSV/TSV header column names")
-                    for lineno, row in enumerate(reader, 2):
-                        if _CSV_EXTRA_KEY in row:
-                            raise DiffSealError(f"{path}:{lineno}: malformed {resolved.upper()} row (too many columns)")
-                        if any(v == _CSV_MISSING_VAL for v in row.values()):
-                            raise DiffSealError(f"{path}:{lineno}: malformed {resolved.upper()} row (too few columns)")
-                        yield dict(row)
+                    yield from _iter_csv_reader(fh, "\t" if resolved == "tsv" else ",", str(path), resolved)
                 return
         except DiffSealError:
             raise
@@ -315,7 +334,6 @@ def get_nested(row: Dict[str, Any], dot_path: str) -> Tuple[bool, Any]:
 
 
 def display_str(val: Any) -> str:
-    """Human/length representation (not for type-preserving hashing)."""
     if val is None:
         return ""
     if isinstance(val, str):
@@ -323,8 +341,13 @@ def display_str(val: Any) -> str:
     return json.dumps(val, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def legacy_v1_bytes(val: Any) -> bytes:
+    """Legacy v1.0.0 untyped string encoding, kept ONLY for backwards-compatible verification of schema v1 manifests."""
+    return display_str(val).encode("utf-8")
+
+
 def canonical_typed_bytes(exists: bool, val: Any) -> bytes:
-    """Type-preserving canonical bytes so 1 != '1', None != '', True != 'true', missing != None."""
+    """Type-preserving canonical bytes so 1 != '1', None != '', True != 'true', 1 != 1.0, missing != null."""
     if not exists:
         return b"M:"
     if val is None:
@@ -340,9 +363,9 @@ def canonical_typed_bytes(exists: bool, val: Any) -> bytes:
     if isinstance(val, str):
         return b"S:" + val.encode("utf-8")
     if isinstance(val, list):
-        parts = [canonical_typed_bytes(True, item) for item in val]
         buf = bytearray(b"L:")
-        for part in parts:
+        for item in val:
+            part = canonical_typed_bytes(True, item)
             buf.extend(len(part).to_bytes(8, "big"))
             buf.extend(part)
         return bytes(buf)
@@ -404,6 +427,199 @@ def hash_multiset(items: List[bytes]) -> str:
     return h.hexdigest()
 
 
+def len_bucket(n: int) -> int:
+    """O(1) bounded log2-like bucket index (0..31) for streaming length histograms."""
+    if n <= 0:
+        return 0
+    if n < 12:
+        return 1
+    return min(31, n.bit_length() - 2)
+
+
+class BoundedCollector:
+    """O(1) memory counter + capped sample collector (fixes P1-4 unbounded index lists)."""
+
+    __slots__ = ("count", "samples")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.samples: List[Any] = []
+
+    def add(self, sample: Any) -> None:
+        self.count += 1
+        if len(self.samples) < MAX_SAMPLE_ITEMS:
+            self.samples.append(sample)
+
+
+def _is_ordered_subsequence(needle: Sequence[bytes], haystack: Sequence[bytes]) -> bool:
+    """True iff every element of needle appears in haystack in the same relative order."""
+    it = iter(haystack)
+    return all(any(h == n for h in it) for n in needle)
+
+
+def _check_keyed_records(
+    raw_by_key: Dict[str, Dict[str, Any]],
+    out_by_key: Dict[str, Dict[str, Any]],
+    *,
+    key_col: str,
+    inspected_cols: Sequence[str],
+    req_set: set,
+    imm_list: Sequence[str],
+    allow_row_delta: int,
+    min_len_ratio: float,
+    check_placeholders: bool,
+    path_prefix: str = "",
+) -> List[Dict[str, Any]]:
+    """
+    UNIFIED per-key verification engine shared by BOTH `data verify --key` AND `manifest verify --key`!
+    Semantics (fixes P0-1 & P0-2):
+      - Dropped keys > allow_row_delta -> KEYS_DROPPED
+      - Any newly invented key not in raw -> KEYS_ADDED (prevents replacing all keys under allow_row_delta!)
+      - Every retained key is verified per-row for immutable hashes, empties, placeholders, and min_len_ratio!
+    """
+    violations: List[Dict[str, Any]] = []
+    pfx = f"{path_prefix}:" if path_prefix else ""
+
+    dropped = [raw_by_key[k]["disp"] for k in raw_by_key if k not in out_by_key]
+    added = [out_by_key[k]["disp"] for k in out_by_key if k not in raw_by_key]
+
+    if len(dropped) > allow_row_delta:
+        violations.append({
+            "code": "KEYS_DROPPED",
+            "column": key_col,
+            "count": len(dropped),
+            "sample_keys": dropped[:MAX_SAMPLE_ITEMS],
+            "message": f"{pfx}{key_col}: {len(dropped)} key(s) dropped (allowed delta: {allow_row_delta}; e.g. {', '.join(dropped[:MAX_SAMPLE_ITEMS])})",
+        })
+    if added:
+        violations.append({
+            "code": "KEYS_ADDED",
+            "column": key_col,
+            "count": len(added),
+            "sample_keys": added[:MAX_SAMPLE_ITEMS],
+            "message": f"{pfx}{key_col}: {len(added)} unexpected new key(s) in output (e.g. {', '.join(added[:MAX_SAMPLE_ITEMS])})",
+        })
+
+    # Verify every retained key strictly per row
+    empty_by_col: Dict[str, BoundedCollector] = {}
+    ph_by_col: Dict[str, BoundedCollector] = {}
+    ph_toks_by_col: Dict[str, set] = {}
+    trunc_by_col: Dict[str, BoundedCollector] = {}
+    imm_by_col: Dict[str, BoundedCollector] = {}
+
+    for k, o_rec in out_by_key.items():
+        r_rec = raw_by_key.get(k)
+        k_disp = o_rec["disp"]
+        for c in inspected_cols:
+            o_empty = c in o_rec["empty"]
+            r_empty = (c in r_rec["empty"]) if r_rec else True
+
+            if c in req_set:
+                if o_empty:
+                    empty_by_col.setdefault(c, BoundedCollector()).add(k_disp)
+            elif r_rec is not None and (not r_empty) and o_empty:
+                empty_by_col.setdefault(c, BoundedCollector()).add(k_disp)
+
+            if check_placeholders:
+                o_tok = o_rec["ph"].get(c)
+                r_tok = r_rec["ph"].get(c) if r_rec else None
+                if o_tok is not None and r_tok is None:
+                    ph_by_col.setdefault(c, BoundedCollector()).add(k_disp)
+                    ph_toks_by_col.setdefault(c, set()).add(o_tok)
+
+            if min_len_ratio > 0.0 and r_rec is not None:
+                r_len = r_rec["lens"].get(c, 0)
+                o_len = o_rec["lens"].get(c, 0)
+                if r_len >= 12 and o_len > 0 and (o_len / r_len) < min_len_ratio:
+                    trunc_by_col.setdefault(c, BoundedCollector()).add(k_disp)
+
+            if c in imm_list and r_rec is not None:
+                if r_rec["imm"].get(c) != o_rec["imm"].get(c):
+                    imm_by_col.setdefault(c, BoundedCollector()).add(k_disp)
+
+    for c in inspected_cols:
+        if c in empty_by_col:
+            bc = empty_by_col[c]
+            violations.append({
+                "code": "SILENT_EMPTY_FIELD",
+                "column": c,
+                "count": bc.count,
+                "sample_keys": bc.samples,
+                "message": f"{pfx}{c}: {bc.count} keyed row(s) silently emptied (e.g. key={', '.join(bc.samples)})",
+            })
+        if c in ph_by_col:
+            bc = ph_by_col[c]
+            toks = sorted(ph_toks_by_col[c])
+            violations.append({
+                "code": "PLACEHOLDER_SUBSTITUTION",
+                "column": c,
+                "count": bc.count,
+                "tokens": toks,
+                "sample_keys": bc.samples,
+                "message": f"{pfx}{c}: {bc.count} keyed row(s) replaced with placeholder ({', '.join(toks)}) e.g. key={', '.join(bc.samples)}",
+            })
+        if c in trunc_by_col:
+            bc = trunc_by_col[c]
+            violations.append({
+                "code": "SILENT_TRUNCATION",
+                "column": c,
+                "count": bc.count,
+                "min_len_ratio": min_len_ratio,
+                "sample_keys": bc.samples,
+                "message": f"{pfx}{c}: {bc.count} keyed row(s) shrank below {min_len_ratio:.0%} (e.g. key={', '.join(bc.samples)})",
+            })
+        if c in imm_by_col:
+            bc = imm_by_col[c]
+            violations.append({
+                "code": "ROW_LINKAGE_MISMATCH",
+                "column": c,
+                "count": bc.count,
+                "sample_keys": bc.samples,
+                "message": f"{pfx}{c}: immutable value changed/swapped on {bc.count} keyed row(s) (e.g. key={', '.join(bc.samples)})",
+            })
+
+    return violations
+
+
+def _build_keyed_row_record(
+    row: Dict[str, Any],
+    key_col: str,
+    inspected_cols: Sequence[str],
+    imm_list: Sequence[str],
+    track_lens: bool,
+) -> Tuple[str, Dict[str, Any]]:
+    kok, kval = get_nested(row, key_col)
+    if not kok or is_empty_value(kval):
+        raise DiffSealError(f"missing/empty primary key '{key_col}'")
+    kb = canonical_typed_bytes(True, kval)
+    k_id = sha256_bytes(kb)[:24]
+    empty_cols: List[str] = []
+    ph_map: Dict[str, str] = {}
+    lens_map: Dict[str, int] = {}
+    imm_map: Dict[str, str] = {}
+
+    for c in inspected_cols:
+        ok, v = get_nested(row, c)
+        if not ok or is_empty_value(v):
+            empty_cols.append(c)
+        elif track_lens:
+            lens_map[c] = len(display_str(v))
+        if ok:
+            tok = is_placeholder_value(v)
+            if tok is not None:
+                ph_map[c] = tok
+        if c in imm_list:
+            imm_map[c] = sha256_bytes(canonical_typed_bytes(ok, v))[:16]
+
+    return k_id, {
+        "disp": display_str(kval)[:64],
+        "empty": empty_cols,
+        "ph": ph_map,
+        "lens": lens_map,
+        "imm": imm_map,
+    }
+
+
 def verify_datasets(
     raw_path: Path,
     out_path: Path,
@@ -418,7 +634,7 @@ def verify_datasets(
     check_placeholders: bool = True,
     check_keys: bool = True,
 ) -> Dict[str, Any]:
-    validate_numeric_args(min_len_ratio, allow_row_delta)
+    min_len_ratio, allow_row_delta = validate_numeric_args(min_len_ratio, allow_row_delta)
     t0 = time.perf_counter()
 
     raw_fmt, raw_iter = iter_records(raw_path, fmt)
@@ -426,27 +642,36 @@ def verify_datasets(
 
     req_set = set(require_cols)
     imm_list = list(dict.fromkeys(immutable_cols))
-    extra_paths = list(dict.fromkeys([c for c in [*require_cols, *imm_list, *([key_col] if key_col else [])] if c]))
-    explicit_cols = list(dict.fromkeys([*require_cols, *imm_list, *([key_col] if key_col else [])]))
+    explicit_cols = list(dict.fromkeys([c for c in [*require_cols, *imm_list, *([key_col] if key_col else [])] if c]))
 
-    # Streaming path: ordered, no primary key, no row-delta shifting ambiguity (exact ordered lock)
+    # ===== MODE 1: STREAMING ORDERED (O(columns) memory when allow_row_delta == 0 & no --key/--ignore-order) =====
     if not ignore_order and not key_col:
         raw_n = 0
         out_n = 0
-        raw_keys_set = set()
-        out_keys_set = set()
-        seen_explicit_in_raw = set()
+        raw_keys_set: set = set()
+        out_keys_set: set = set()
+        seen_explicit_in_raw: set = set()
 
-        empty_rows: Dict[str, List[int]] = {}
-        trunc_rows: Dict[str, List[int]] = {}
+        # P1-4: Bounded collectors (O(1) memory regardless of how many rows violate!)
+        pos_empty: Dict[str, BoundedCollector] = {}
+        req_empty: Dict[str, BoundedCollector] = {}
+        pos_trunc: Dict[str, BoundedCollector] = {}
+        pos_ph: Dict[str, BoundedCollector] = {}
+        pos_ph_toks: Dict[str, set] = {}
+
+        raw_non_empty: Counter = Counter()
+        out_non_empty: Counter = Counter()
         raw_ph_counts: Dict[str, Counter] = {}
         out_ph_counts: Dict[str, Counter] = {}
-        ph_pos_hits: Dict[str, List[Tuple[int, str]]] = {}
+        raw_min_len: Dict[str, int] = {}
+        out_min_len: Dict[str, int] = {}
 
         imm_raw_hash = {c: hashlib.sha256() for c in imm_list}
         imm_out_hash = {c: hashlib.sha256() for c in imm_list}
-        raw_non_empty_counts: Counter = Counter()
-        out_non_empty_counts: Counter = Counter()
+        # Only collected when allow_row_delta > 0 and imm_list is non-empty for ordered subsequence verification
+        need_subseq = allow_row_delta > 0 and len(imm_list) > 0
+        raw_imm_seq: List[bytes] = []
+        out_imm_seq: List[bytes] = []
 
         sentinel = object()
         for idx, (r_row, o_row) in enumerate(itertools.zip_longest(raw_iter, out_iter, fillvalue=sentinel)):
@@ -454,24 +679,24 @@ def verify_datasets(
                 raw_n += 1
                 raw_keys_set.update(r_row.keys())
                 for c in explicit_cols:
-                    ok, _ = get_nested(r_row, c)
-                    if ok:
+                    if get_nested(r_row, c)[0]:
                         seen_explicit_in_raw.add(c)
                 for c in imm_list:
-                    ok, v = get_nested(r_row, c)
-                    feed_hash(imm_raw_hash[c], canonical_typed_bytes(ok, v))
+                    feed_hash(imm_raw_hash[c], canonical_typed_bytes(*get_nested(r_row, c)))
+                if need_subseq:
+                    raw_imm_seq.append(tuple_bytes(r_row, imm_list))
             if o_row is not sentinel:
                 out_n += 1
                 out_keys_set.update(o_row.keys())
                 for c in imm_list:
-                    ok, v = get_nested(o_row, c)
-                    feed_hash(imm_out_hash[c], canonical_typed_bytes(ok, v))
+                    feed_hash(imm_out_hash[c], canonical_typed_bytes(*get_nested(o_row, c)))
+                if need_subseq:
+                    out_imm_seq.append(tuple_bytes(o_row, imm_list))
 
-            # Inspect ALL columns present in raw_row + explicit nested paths (fixes P1 #1!)
             cols_this_row = list(dict.fromkeys([
                 *(r_row.keys() if r_row is not sentinel else ()),
                 *(o_row.keys() if o_row is not sentinel else ()),
-                *extra_paths,
+                *explicit_cols,
             ]))
 
             for c in cols_this_row:
@@ -479,9 +704,15 @@ def verify_datasets(
                 o_ok, o_val = get_nested(o_row, c) if o_row is not sentinel else (False, None)
 
                 if r_row is not sentinel and r_ok and not is_empty_value(r_val):
-                    raw_non_empty_counts[c] += 1
+                    raw_non_empty[c] += 1
+                    rl = len(display_str(r_val))
+                    if c not in raw_min_len or rl < raw_min_len[c]:
+                        raw_min_len[c] = rl
                 if o_row is not sentinel and o_ok and not is_empty_value(o_val):
-                    out_non_empty_counts[c] += 1
+                    out_non_empty[c] += 1
+                    ol = len(display_str(o_val))
+                    if c not in out_min_len or ol < out_min_len[c]:
+                        out_min_len[c] = ol
 
                 if check_placeholders:
                     if r_row is not sentinel and r_ok:
@@ -492,20 +723,19 @@ def verify_datasets(
                         otok = is_placeholder_value(o_val)
                         if otok is not None:
                             out_ph_counts.setdefault(c, Counter())[otok] += 1
-                            if allow_row_delta == 0 and (not r_ok or is_placeholder_value(r_val) is None):
-                                ph_pos_hits.setdefault(c, []).append((idx, otok))
+                            if not r_ok or is_placeholder_value(r_val) is None:
+                                pos_ph.setdefault(c, BoundedCollector()).add(idx)
+                                pos_ph_toks.setdefault(c, set()).add(otok)
 
                 if o_row is not sentinel:
-                    if c in req_set:
-                        if not o_ok or is_empty_value(o_val):
-                            empty_rows.setdefault(c, []).append(idx)
-                    elif allow_row_delta == 0 and r_row is not sentinel and r_ok and not is_empty_value(r_val):
-                        if not o_ok or is_empty_value(o_val):
-                            empty_rows.setdefault(c, []).append(idx)
+                    if c in req_set and (not o_ok or is_empty_value(o_val)):
+                        req_empty.setdefault(c, BoundedCollector()).add(idx)
+                    if r_row is not sentinel and r_ok and not is_empty_value(r_val) and (not o_ok or is_empty_value(o_val)):
+                        pos_empty.setdefault(c, BoundedCollector()).add(idx)
 
+                # P0-3: ALWAYS record per-row truncation even if allow_row_delta > 0 (evaluated if raw_n == out_n!)
                 if (
                     min_len_ratio > 0.0
-                    and allow_row_delta == 0
                     and r_row is not sentinel
                     and o_row is not sentinel
                     and r_ok
@@ -516,15 +746,15 @@ def verify_datasets(
                     r_len = len(display_str(r_val))
                     o_len = len(display_str(o_val))
                     if r_len >= 12 and (o_len / r_len) < min_len_ratio:
-                        trunc_rows.setdefault(c, []).append(idx)
+                        pos_trunc.setdefault(c, BoundedCollector()).add(idx)
 
-        # P0 #5: Catch misspelled --require / --immutable column names!
         if raw_n > 0:
             missing_explicit = [c for c in explicit_cols if c not in seen_explicit_in_raw]
             if missing_explicit:
                 raise DiffSealError(f"Column(s) not found in raw dataset '{raw_path}': {', '.join(missing_explicit)}")
 
         violations: List[Dict[str, Any]] = []
+        rows_aligned = (raw_n == out_n)
         if abs(out_n - raw_n) > allow_row_delta:
             violations.append({
                 "code": "ROW_COUNT_MISMATCH",
@@ -542,44 +772,51 @@ def verify_datasets(
                     "message": f"Columns silently dropped: {', '.join(dropped)}",
                 })
 
-        all_inspected = sorted(raw_keys_set | set(extra_paths))
+        all_inspected = sorted(raw_keys_set | set(explicit_cols))
         for c in all_inspected:
-            if c in empty_rows:
-                sample = empty_rows[c][:5]
+            if c in req_empty:
+                bc = req_empty[c]
                 violations.append({
                     "code": "SILENT_EMPTY_FIELD",
                     "column": c,
-                    "count": len(empty_rows[c]),
-                    "sample_rows": sample,
-                    "message": f"{c}: {len(empty_rows[c])} row(s) silently emptied (e.g. #{', #'.join(map(str, sample))})",
+                    "count": bc.count,
+                    "sample_rows": bc.samples,
+                    "message": f"{c}: {bc.count} required row(s) silently emptied (e.g. #{', #'.join(map(str, bc.samples))})",
                 })
-            elif allow_row_delta > 0 and c not in req_set:
-                raw_empty = raw_n - raw_non_empty_counts[c]
-                out_empty = out_n - out_non_empty_counts[c]
-                if out_empty > raw_empty:
+            elif rows_aligned and c in pos_empty:
+                bc = pos_empty[c]
+                violations.append({
+                    "code": "SILENT_EMPTY_FIELD",
+                    "column": c,
+                    "count": bc.count,
+                    "sample_rows": bc.samples,
+                    "message": f"{c}: {bc.count} row(s) silently emptied (e.g. #{', #'.join(map(str, bc.samples))})",
+                })
+            elif not rows_aligned:
+                raw_empty_cnt = raw_n - raw_non_empty[c]
+                out_empty_cnt = out_n - out_non_empty[c]
+                if out_empty_cnt > raw_empty_cnt:
                     violations.append({
                         "code": "SILENT_EMPTY_FIELD",
                         "column": c,
-                        "count": out_empty - raw_empty,
-                        "message": f"{c}: empty rows increased from {raw_empty} to {out_empty}",
+                        "count": out_empty_cnt - raw_empty_cnt,
+                        "message": f"{c}: empty rows increased from {raw_empty_cnt} to {out_empty_cnt}",
                     })
 
             if check_placeholders:
-                if allow_row_delta == 0:
-                    hits = ph_pos_hits.get(c, [])
-                    if hits:
-                        sample = [i for i, _ in hits[:5]]
-                        toks = sorted({tok for _, tok in hits[:10]})
+                if rows_aligned:
+                    if c in pos_ph:
+                        bc = pos_ph[c]
+                        toks = sorted(pos_ph_toks[c])
                         violations.append({
                             "code": "PLACEHOLDER_SUBSTITUTION",
                             "column": c,
-                            "count": len(hits),
+                            "count": bc.count,
                             "tokens": toks,
-                            "sample_rows": sample,
-                            "message": f"{c}: {len(hits)} row(s) replaced with placeholder ({', '.join(toks)}) e.g. #{', #'.join(map(str, sample))}",
+                            "sample_rows": bc.samples,
+                            "message": f"{c}: {bc.count} row(s) replaced with placeholder ({', '.join(toks)}) e.g. #{', #'.join(map(str, bc.samples))}",
                         })
                 else:
-                    # P1 #3: Multiset placeholder count comparison avoids shifting false positives
                     rc = raw_ph_counts.get(c, Counter())
                     oc = out_ph_counts.get(c, Counter())
                     added_tokens = {tok: oc[tok] - rc[tok] for tok in oc if oc[tok] > rc[tok]}
@@ -593,37 +830,60 @@ def verify_datasets(
                             "message": f"{c}: {total_added} new placeholder/redaction marker(s) ({', '.join(sorted(added_tokens.keys()))})",
                         })
 
-            if c in trunc_rows:
-                sample = trunc_rows[c][:5]
-                violations.append({
-                    "code": "SILENT_TRUNCATION",
-                    "column": c,
-                    "count": len(trunc_rows[c]),
-                    "min_len_ratio": min_len_ratio,
-                    "sample_rows": sample,
-                    "message": f"{c}: {len(trunc_rows[c])} row(s) shrank below {min_len_ratio:.0%} of original length (e.g. #{', #'.join(map(str, sample))})",
-                })
+            if min_len_ratio > 0.0:
+                if rows_aligned:
+                    if c in pos_trunc:
+                        bc = pos_trunc[c]
+                        violations.append({
+                            "code": "SILENT_TRUNCATION",
+                            "column": c,
+                            "count": bc.count,
+                            "min_len_ratio": min_len_ratio,
+                            "sample_rows": bc.samples,
+                            "message": f"{c}: {bc.count} row(s) shrank below {min_len_ratio:.0%} of original length (e.g. #{', #'.join(map(str, bc.samples))})",
+                        })
+                else:
+                    rm = raw_min_len.get(c, 0)
+                    om = out_min_len.get(c, 0)
+                    if rm >= 12 and om > 0 and (om / rm) < min_len_ratio:
+                        violations.append({
+                            "code": "SILENT_TRUNCATION",
+                            "column": c,
+                            "min_len_ratio": min_len_ratio,
+                            "message": f"{c}: min row length collapsed {rm} -> {om} chars ({om/rm:.1%} < {min_len_ratio:.0%})",
+                        })
 
         hashes: Dict[str, Dict[str, str]] = {}
-        for c in imm_list:
-            hr = imm_raw_hash[c].hexdigest()
-            ho = imm_out_hash[c].hexdigest()
-            hashes[c] = {"raw": hr[:12], "out": ho[:12]}
-            if hr != ho:
+        if rows_aligned or allow_row_delta == 0:
+            for c in imm_list:
+                hr = imm_raw_hash[c].hexdigest()
+                ho = imm_out_hash[c].hexdigest()
+                hashes[c] = {"raw": hr[:12], "out": ho[:12]}
+                if hr != ho:
+                    violations.append({
+                        "code": "HASH_MISMATCH",
+                        "column": c,
+                        "raw_sha256": hr[:12],
+                        "out_sha256": ho[:12],
+                        "ignore_order": False,
+                        "message": f"HASH_MISMATCH({c}): {hr[:12]} != {ho[:12]}",
+                    })
+        elif need_subseq:
+            # P0-2 unified filtering + immutable semantics without --key: retained rows must be an exact ordered subsequence!
+            for c in imm_list:
+                hashes[c] = {"raw": imm_raw_hash[c].hexdigest()[:12], "out": imm_out_hash[c].hexdigest()[:12]}
+            if out_n > raw_n or not _is_ordered_subsequence(out_imm_seq, raw_imm_seq):
                 violations.append({
                     "code": "HASH_MISMATCH",
-                    "column": c,
-                    "raw_sha256": hr[:12],
-                    "out_sha256": ho[:12],
-                    "ignore_order": False,
-                    "message": f"HASH_MISMATCH({c}): {hr[:12]} != {ho[:12]}",
+                    "columns": imm_list,
+                    "message": f"Immutable columns ({', '.join(imm_list)}) do not match an intact ordered subsequence of raw rows",
                 })
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "ok": len(violations) == 0,
             "command": "data.verify",
-            "mode": "streaming-ordered",
+            "mode": "streaming-ordered" if not need_subseq else "ordered-filtered",
             "raw": str(raw_path),
             "out": str(out_path),
             "format": out_fmt,
@@ -634,7 +894,7 @@ def verify_datasets(
             "violations": violations,
         }
 
-    # Indexed path: --key alignment OR --ignore-order joint-tuple hashing
+    # ===== MODE 2: KEY-ALIGNED OR UNORDERED MULTISET =====
     raw_rows = list(raw_iter)
     out_rows = list(out_iter)
     raw_n, out_n = len(raw_rows), len(out_rows)
@@ -664,159 +924,78 @@ def verify_datasets(
                 "message": f"Columns silently dropped: {', '.join(dropped)}",
             })
 
-    all_inspected = list(dict.fromkeys([*sorted(raw_keys_set), *extra_paths]))
+    all_inspected = list(dict.fromkeys([*sorted(raw_keys_set), *explicit_cols]))
     hashes = {}
 
     if key_col:
-        raw_by_key: Dict[bytes, Tuple[int, Dict[str, Any]]] = {}
-        out_by_key: Dict[bytes, Tuple[int, Dict[str, Any]]] = {}
-        raw_dups: List[str] = []
-        out_dups: List[str] = []
-        missing_key_out: List[int] = []
+        raw_by_key: Dict[str, Dict[str, Any]] = {}
+        out_by_key: Dict[str, Dict[str, Any]] = {}
+        raw_dups = BoundedCollector()
+        out_dups = BoundedCollector()
+        missing_key_out = BoundedCollector()
 
         for i, r in enumerate(raw_rows):
-            ok, v = get_nested(r, key_col)
-            if not ok or is_empty_value(v):
-                raise DiffSealError(f"Raw dataset row #{i} has missing/empty primary key '{key_col}'")
-            kb = canonical_typed_bytes(True, v)
-            if kb in raw_by_key:
-                raw_dups.append(display_str(v))
+            try:
+                k_id, rec = _build_keyed_row_record(r, key_col, all_inspected, imm_list, track_lens=(min_len_ratio > 0.0))
+            except DiffSealError as exc:
+                raise DiffSealError(f"Raw dataset row #{i}: {exc}") from exc
+            if k_id in raw_by_key:
+                raw_dups.add(rec["disp"])
             else:
-                raw_by_key[kb] = (i, r)
-        if raw_dups:
-            raise DiffSealError(f"Raw dataset contains duplicate '{key_col}' key(s): {', '.join(raw_dups[:5])}")
+                raw_by_key[k_id] = rec
+        if raw_dups.count > 0:
+            raise DiffSealError(f"Raw dataset contains duplicate '{key_col}' key(s): {', '.join(raw_dups.samples)}")
 
         for i, r in enumerate(out_rows):
-            ok, v = get_nested(r, key_col)
-            if not ok or is_empty_value(v):
-                missing_key_out.append(i)
+            try:
+                k_id, rec = _build_keyed_row_record(r, key_col, all_inspected, imm_list, track_lens=(min_len_ratio > 0.0))
+            except DiffSealError:
+                missing_key_out.add(i)
                 continue
-            kb = canonical_typed_bytes(True, v)
-            if kb in out_by_key:
-                out_dups.append(display_str(v))
+            if k_id in out_by_key:
+                out_dups.add(rec["disp"])
             else:
-                out_by_key[kb] = (i, r)
+                out_by_key[k_id] = rec
 
-        if missing_key_out:
+        if missing_key_out.count > 0:
             violations.append({
                 "code": "SILENT_EMPTY_FIELD",
                 "column": key_col,
-                "count": len(missing_key_out),
-                "sample_rows": missing_key_out[:5],
-                "message": f"{key_col}: {len(missing_key_out)} output row(s) missing primary key",
+                "count": missing_key_out.count,
+                "sample_rows": missing_key_out.samples,
+                "message": f"{key_col}: {missing_key_out.count} output row(s) missing primary key",
             })
-        if out_dups:
+        if out_dups.count > 0:
             violations.append({
                 "code": "DUPLICATE_KEY",
                 "column": key_col,
-                "count": len(out_dups),
-                "sample_keys": out_dups[:5],
-                "message": f"{key_col}: {len(out_dups)} duplicate key(s) in output (e.g. {', '.join(out_dups[:5])})",
+                "count": out_dups.count,
+                "sample_keys": out_dups.samples,
+                "message": f"{key_col}: {out_dups.count} duplicate key(s) in output (e.g. {', '.join(out_dups.samples)})",
             })
 
-        dropped_keys = [display_str(get_nested(raw_by_key[kb][1], key_col)[1]) for kb in raw_by_key if kb not in out_by_key]
-        added_keys = [display_str(get_nested(out_by_key[kb][1], key_col)[1]) for kb in out_by_key if kb not in raw_by_key]
-        if len(dropped_keys) > allow_row_delta:
-            violations.append({
-                "code": "KEYS_DROPPED",
-                "column": key_col,
-                "count": len(dropped_keys),
-                "sample_keys": dropped_keys[:5],
-                "message": f"{key_col}: {len(dropped_keys)} key(s) dropped (e.g. {', '.join(dropped_keys[:5])})",
-            })
-        if added_keys:
-            violations.append({
-                "code": "KEYS_ADDED",
-                "column": key_col,
-                "count": len(added_keys),
-                "sample_keys": added_keys[:5],
-                "message": f"{key_col}: {len(added_keys)} unexpected new key(s) in output (e.g. {', '.join(added_keys[:5])})",
-            })
+        violations.extend(
+            _check_keyed_records(
+                raw_by_key,
+                out_by_key,
+                key_col=key_col,
+                inspected_cols=all_inspected,
+                req_set=req_set,
+                imm_list=imm_list,
+                allow_row_delta=allow_row_delta,
+                min_len_ratio=min_len_ratio,
+                check_placeholders=check_placeholders,
+            )
+        )
 
-        # Per-key aligned checks (catches cross-row swaps, single-row truncation, empties, placeholders!)
-        for c in all_inspected:
-            empty_hits: List[str] = []
-            ph_hits: List[Tuple[str, str]] = []
-            trunc_hits: List[str] = []
-            imm_mismatch: List[str] = []
-
-            for kb, (_, o_row) in out_by_key.items():
-                k_disp = display_str(get_nested(o_row, key_col)[1])
-                o_ok, o_val = get_nested(o_row, c)
-                r_pair = raw_by_key.get(kb)
-                r_ok, r_val = get_nested(r_pair[1], c) if r_pair else (False, None)
-
-                if c in req_set:
-                    if not o_ok or is_empty_value(o_val):
-                        empty_hits.append(k_disp)
-                elif r_pair and r_ok and not is_empty_value(r_val) and (not o_ok or is_empty_value(o_val)):
-                    empty_hits.append(k_disp)
-
-                if check_placeholders and o_ok:
-                    otok = is_placeholder_value(o_val)
-                    if otok is not None and (not r_ok or is_placeholder_value(r_val) is None):
-                        ph_hits.append((k_disp, otok))
-
-                if min_len_ratio > 0.0 and r_pair and r_ok and o_ok and not is_empty_value(r_val) and not is_empty_value(o_val):
-                    r_len = len(display_str(r_val))
-                    o_len = len(display_str(o_val))
-                    if r_len >= 12 and (o_len / r_len) < min_len_ratio:
-                        trunc_hits.append(k_disp)
-
-                if c in imm_list and r_pair:
-                    if canonical_typed_bytes(r_ok, r_val) != canonical_typed_bytes(o_ok, o_val):
-                        imm_mismatch.append(k_disp)
-
-            if empty_hits:
-                violations.append({
-                    "code": "SILENT_EMPTY_FIELD",
-                    "column": c,
-                    "count": len(empty_hits),
-                    "sample_keys": empty_hits[:5],
-                    "message": f"{c}: {len(empty_hits)} keyed row(s) silently emptied (e.g. key={', '.join(empty_hits[:5])})",
-                })
-            if ph_hits:
-                toks = sorted({tok for _, tok in ph_hits[:10]})
-                sample = [k for k, _ in ph_hits[:5]]
-                violations.append({
-                    "code": "PLACEHOLDER_SUBSTITUTION",
-                    "column": c,
-                    "count": len(ph_hits),
-                    "tokens": toks,
-                    "sample_keys": sample,
-                    "message": f"{c}: {len(ph_hits)} keyed row(s) replaced with placeholder ({', '.join(toks)}) e.g. key={', '.join(sample)}",
-                })
-            if trunc_hits:
-                violations.append({
-                    "code": "SILENT_TRUNCATION",
-                    "column": c,
-                    "count": len(trunc_hits),
-                    "sample_keys": trunc_hits[:5],
-                    "message": f"{c}: {len(trunc_hits)} keyed row(s) shrank below {min_len_ratio:.0%} (e.g. key={', '.join(trunc_hits[:5])})",
-                })
-            if imm_mismatch:
-                violations.append({
-                    "code": "ROW_LINKAGE_MISMATCH",
-                    "column": c,
-                    "count": len(imm_mismatch),
-                    "sample_keys": imm_mismatch[:5],
-                    "message": f"{c}: immutable value mismatch on {len(imm_mismatch)} keyed row(s) (e.g. key={', '.join(imm_mismatch[:5])})",
-                })
-
+        # Report retained-key immutable hashes (consistent with allow_row_delta filtering!)
+        retained_keys = sorted(k for k in out_by_key if k in raw_by_key)
         for c in imm_list:
-            hr = hash_multiset([tuple_bytes(r, [key_col, c]) for r in raw_rows])
-            ho = hash_multiset([tuple_bytes(r, [key_col, c]) for r in out_rows])
+            hr = hash_multiset([f"{k}:{raw_by_key[k]['imm'].get(c, '')}".encode() for k in retained_keys])
+            ho = hash_multiset([f"{k}:{out_by_key[k]['imm'].get(c, '')}".encode() for k in retained_keys])
             hashes[c] = {"raw": hr[:12], "out": ho[:12]}
-            if hr != ho and not any(v["code"] == "ROW_LINKAGE_MISMATCH" and v.get("column") == c for v in violations):
-                violations.append({
-                    "code": "HASH_MISMATCH",
-                    "column": c,
-                    "raw_sha256": hr[:12],
-                    "out_sha256": ho[:12],
-                    "message": f"HASH_MISMATCH({key_col}+{c}): {hr[:12]} != {ho[:12]}",
-                })
     else:
-        # --ignore-order without --key: multiset checks + joint tuple hash across immutable columns + distribution truncation check!
+        # --ignore-order without --key
         for c in all_inspected:
             raw_non_empty = 0
             out_non_empty = 0
@@ -829,7 +1008,8 @@ def verify_datasets(
                 ok, v = get_nested(r, c)
                 if ok and not is_empty_value(v):
                     raw_non_empty += 1
-                    raw_lens.append(len(display_str(v)))
+                    if min_len_ratio > 0.0:
+                        raw_lens.append(len(display_str(v)))
                 if check_placeholders and ok:
                     tok = is_placeholder_value(v)
                     if tok is not None:
@@ -839,7 +1019,8 @@ def verify_datasets(
                 ok, v = get_nested(r, c)
                 if ok and not is_empty_value(v):
                     out_non_empty += 1
-                    out_lens.append(len(display_str(v)))
+                    if min_len_ratio > 0.0:
+                        out_lens.append(len(display_str(v)))
                 if check_placeholders and ok:
                     tok = is_placeholder_value(v)
                     if tok is not None:
@@ -875,7 +1056,6 @@ def verify_datasets(
                     })
 
             if min_len_ratio > 0.0 and raw_lens and out_lens:
-                # Compare sorted length distributions (catches single-row truncation even if another row grows! Fixes P1 #2!)
                 raw_lens.sort()
                 out_lens.sort()
                 compare_n = min(len(raw_lens), len(out_lens))
@@ -892,33 +1072,43 @@ def verify_datasets(
                         "message": f"{c}: {short_count} row(s) in sorted length distribution collapsed below {min_len_ratio:.0%} (min {raw_lens[0]} -> {out_lens[0]} chars)",
                     })
 
-        # Individual immutable column hashes
-        for c in imm_list:
-            hr = hash_multiset([canonical_typed_bytes(*get_nested(r, c)) for r in raw_rows])
-            ho = hash_multiset([canonical_typed_bytes(*get_nested(r, c)) for r in out_rows])
-            hashes[c] = {"raw": hr[:12], "out": ho[:12]}
-            if hr != ho:
+        if allow_row_delta == 0:
+            for c in imm_list:
+                hr = hash_multiset([canonical_typed_bytes(*get_nested(r, c)) for r in raw_rows])
+                ho = hash_multiset([canonical_typed_bytes(*get_nested(r, c)) for r in out_rows])
+                hashes[c] = {"raw": hr[:12], "out": ho[:12]}
+                if hr != ho:
+                    violations.append({
+                        "code": "HASH_MISMATCH",
+                        "column": c,
+                        "raw_sha256": hr[:12],
+                        "out_sha256": ho[:12],
+                        "ignore_order": True,
+                        "message": f"HASH_MISMATCH({c}): {hr[:12]} != {ho[:12]}",
+                    })
+            if len(imm_list) >= 2:
+                jr = hash_multiset([tuple_bytes(r, imm_list) for r in raw_rows])
+                jo = hash_multiset([tuple_bytes(r, imm_list) for r in out_rows])
+                hashes["__joint__"] = {"raw": jr[:12], "out": jo[:12]}
+                if jr != jo:
+                    violations.append({
+                        "code": "ROW_LINKAGE_MISMATCH",
+                        "columns": imm_list,
+                        "raw_sha256": jr[:12],
+                        "out_sha256": jo[:12],
+                        "message": f"Cross-row linkage mismatch across ({', '.join(imm_list)}): {jr[:12]} != {jo[:12]}",
+                    })
+        elif imm_list:
+            # P0-2 unified filtering + immutable multiset subset check!
+            raw_tuples = Counter(tuple_bytes(r, imm_list) for r in raw_rows)
+            out_tuples = Counter(tuple_bytes(r, imm_list) for r in out_rows)
+            extra_in_out = sum(cnt - raw_tuples[t] for t, cnt in out_tuples.items() if cnt > raw_tuples[t])
+            if extra_in_out > 0:
                 violations.append({
                     "code": "HASH_MISMATCH",
-                    "column": c,
-                    "raw_sha256": hr[:12],
-                    "out_sha256": ho[:12],
-                    "ignore_order": True,
-                    "message": f"HASH_MISMATCH({c}): {hr[:12]} != {ho[:12]}",
-                })
-
-        # P0 #4: Joint tuple hash across ALL immutable columns to block cross-row swapping!
-        if len(imm_list) >= 2:
-            jr = hash_multiset([tuple_bytes(r, imm_list) for r in raw_rows])
-            jo = hash_multiset([tuple_bytes(r, imm_list) for r in out_rows])
-            hashes["__joint__"] = {"raw": jr[:12], "out": jo[:12]}
-            if jr != jo:
-                violations.append({
-                    "code": "ROW_LINKAGE_MISMATCH",
                     "columns": imm_list,
-                    "raw_sha256": jr[:12],
-                    "out_sha256": jo[:12],
-                    "message": f"Cross-row linkage mismatch across ({', '.join(imm_list)}): {jr[:12]} != {jo[:12]}",
+                    "count": extra_in_out,
+                    "message": f"Immutable tuple(s) ({', '.join(imm_list)}) modified or added on {extra_in_out} row(s)",
                 })
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -968,49 +1158,55 @@ def compute_dataset_seal(
     ignore_order: bool,
     min_len_ratio: float,
     source_name: str,
+    legacy_v1_hashing: bool = False,
 ) -> Dict[str, Any]:
-    """Compute seal statistics, typed hashes, length summaries, and optional key-bound hashes."""
+    """
+    Compute dataset seal statistics.
+    - Without --key / --ignore-order: streams in O(columns) memory using a fixed 32-bucket
+      log2 length histogram (fixes P1-4: never stores all row lengths in memory!).
+    - With --key: records compact per-key row seals (`keyed_rows`) so manifest verify
+      enforces exact per-row truncation, key-set integrity, and retained-row immutability (fixes P0-1 & P0-2!).
+    """
     row_count = 0
-    keys_set = set()
-    explicit_cols = list(dict.fromkeys([*require_cols, *immutable_cols, *([key_col] if key_col else [])]))
-    seen_explicit = set()
+    keys_set: set = set()
+    imm_list = list(dict.fromkeys(immutable_cols))
+    explicit_cols = list(dict.fromkeys([c for c in [*require_cols, *imm_list, *([key_col] if key_col else [])] if c]))
+    seen_explicit: set = set()
 
     col_non_empty: Counter = Counter()
     col_total_chars: Counter = Counter()
     col_min_len: Dict[str, int] = {}
+    col_len_hist: Dict[str, List[int]] = {}
     col_ph_counts: Dict[str, Counter] = {}
     col_ord_hash: Dict[str, "hashlib._Hash"] = {}
     col_unord_items: Dict[str, List[bytes]] = {}
-    col_lens: Dict[str, List[int]] = {}
     joint_items: List[bytes] = []
-    key_set_seen = set()
-    key_dups: List[str] = []
-    key_hashes: List[bytes] = []
 
-    imm_list = list(dict.fromkeys(immutable_cols))
-    need_unord = ignore_order or bool(key_col)
-    need_lens = min_len_ratio > 0.0
+    keyed_rows: Dict[str, Dict[str, Any]] = {}
+    key_dups = BoundedCollector()
+
+    need_unord = (ignore_order or legacy_v1_hashing) and not key_col
+    need_hist = min_len_ratio > 0.0 and not key_col
 
     for idx, row in enumerate(row_iter):
         row_count += 1
         keys_set.update(row.keys())
         for c in explicit_cols:
-            ok, _ = get_nested(row, c)
-            if ok:
+            if get_nested(row, c)[0]:
                 seen_explicit.add(c)
 
-        if key_col:
-            kok, kval = get_nested(row, key_col)
-            if not kok or is_empty_value(kval):
-                raise DiffSealError(f"{source_name}: row #{idx} missing primary key '{key_col}'")
-            kb = canonical_typed_bytes(True, kval)
-            if kb in key_set_seen:
-                key_dups.append(display_str(kval))
-            else:
-                key_set_seen.add(kb)
-                key_hashes.append(kb)
-
         row_cols = list(dict.fromkeys([*row.keys(), *explicit_cols]))
+
+        if key_col:
+            try:
+                k_id, rec = _build_keyed_row_record(row, key_col, row_cols, imm_list, track_lens=(min_len_ratio > 0.0))
+            except DiffSealError as exc:
+                raise DiffSealError(f"{source_name}: row #{idx} {exc}") from exc
+            if k_id in keyed_rows:
+                key_dups.add(rec["disp"])
+            else:
+                keyed_rows[k_id] = rec
+
         for c in row_cols:
             ok, val = get_nested(row, c)
             if ok and not is_empty_value(val):
@@ -1019,28 +1215,27 @@ def compute_dataset_seal(
                 col_total_chars[c] += ln
                 if c not in col_min_len or ln < col_min_len[c]:
                     col_min_len[c] = ln
-                if need_lens:
-                    col_lens.setdefault(c, []).append(ln)
+                if need_hist:
+                    hist = col_len_hist.setdefault(c, [0] * 32)
+                    hist[len_bucket(ln)] += 1
             if ok:
                 tok = is_placeholder_value(val)
                 if tok is not None:
                     col_ph_counts.setdefault(c, Counter())[tok] += 1
 
             if c in imm_list:
-                tb = canonical_typed_bytes(ok, val)
+                tb = legacy_v1_bytes(val) if legacy_v1_hashing else canonical_typed_bytes(ok, val)
                 if c not in col_ord_hash:
                     col_ord_hash[c] = hashlib.sha256()
                 feed_hash(col_ord_hash[c], tb)
                 if need_unord:
-                    item = tuple_bytes(row, [key_col, c]) if key_col else tb
-                    col_unord_items.setdefault(c, []).append(item)
+                    col_unord_items.setdefault(c, []).append(tb)
 
-        if len(imm_list) >= 2 and (ignore_order or key_col):
-            joint_cols = list(dict.fromkeys(([key_col] if key_col else []) + imm_list))
-            joint_items.append(tuple_bytes(row, joint_cols))
+        if len(imm_list) >= 2 and ignore_order and not key_col and not legacy_v1_hashing:
+            joint_items.append(tuple_bytes(row, imm_list))
 
-    if key_dups:
-        raise DiffSealError(f"{source_name}: duplicate primary key '{key_col}' values (e.g. {', '.join(key_dups[:5])})")
+    if key_dups.count > 0:
+        raise DiffSealError(f"{source_name}: duplicate primary key '{key_col}' values (e.g. {', '.join(key_dups.samples)})")
     if row_count > 0:
         missing_explicit = [c for c in explicit_cols if c not in seen_explicit]
         if missing_explicit:
@@ -1055,10 +1250,8 @@ def compute_dataset_seal(
             "min_len": col_min_len.get(c, 0),
             "placeholder_counts": dict(col_ph_counts.get(c, {})),
         }
-        if need_lens and c in col_lens:
-            lens = sorted(col_lens[c])
-            p10_idx = max(0, int(len(lens) * 0.10))
-            entry["p10_len"] = lens[p10_idx]
+        if need_hist and c in col_len_hist:
+            entry["len_hist"] = col_len_hist[c]
         if c in imm_list:
             entry["sha256_ordered"] = col_ord_hash[c].hexdigest() if c in col_ord_hash else sha256_bytes(b"")
             if need_unord:
@@ -1071,8 +1264,8 @@ def compute_dataset_seal(
         "columns": columns_out,
     }
     if key_col:
-        result["key_set_sha256"] = hash_multiset(key_hashes)
-    if len(imm_list) >= 2 and (ignore_order or key_col):
+        result["keyed_rows"] = keyed_rows
+    if len(imm_list) >= 2 and ignore_order and not key_col and not legacy_v1_hashing:
         result["joint_sha256_unordered"] = hash_multiset(joint_items)
     return result
 
@@ -1088,7 +1281,7 @@ def build_manifest(
     min_len_ratio: float = 0.0,
     allow_row_delta: int = 0,
 ) -> Dict[str, Any]:
-    validate_numeric_args(min_len_ratio, allow_row_delta)
+    min_len_ratio, allow_row_delta = validate_numeric_args(min_len_ratio, allow_row_delta)
     datasets: Dict[str, Any] = {}
     for d_str in dataset_paths:
         p = Path(d_str)
@@ -1118,10 +1311,15 @@ def build_manifest(
     for fpath in expand_paths(protect_paths):
         protected_files[str(fpath)] = sha256_file(fpath)
 
+    # P1-3: Refuse creating an un-verifiable empty seal when empty directories were given with 0 datasets!
+    if len(datasets) == 0 and len(protected_files) == 0:
+        raise DiffSealError("Nothing to seal: provided path(s) contain 0 datasets and 0 files.")
+
     return {
         "schema_version": 2,
         "tool": "diffseal",
         "tool_version": __version__,
+        "hash_encoding": "typed-v2",
         "created_at": utc_now_iso(),
         "datasets": datasets,
         "protected_globs": list(protect_paths),
@@ -1129,8 +1327,12 @@ def build_manifest(
     }
 
 
+def _is_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SHA256_RE.match(val))
+
+
 def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
-    """P0 #5: Reject empty {}, missing schema_version, wrong tool, or empty seal targets."""
+    """P0-5: Deep structural validation of every dataset, immutable column hash, keyed_rows, and protected_files."""
     if not isinstance(manifest, dict):
         raise DiffSealError(f"Manifest '{manifest_path}' must be a JSON object")
     if manifest.get("tool") != "diffseal":
@@ -1144,9 +1346,44 @@ def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
         raise DiffSealError(f"Manifest '{manifest_path}' must contain 'datasets' and 'protected_files' objects")
     if len(datasets) == 0 and len(protected) == 0:
         raise DiffSealError(f"Manifest '{manifest_path}' seals 0 datasets and 0 protected files (empty seal refused)")
+
+    for f_str, f_hash in protected.items():
+        if not isinstance(f_str, str) or not _is_sha256_hex(f_hash):
+            raise DiffSealError(f"Manifest '{manifest_path}' has invalid SHA-256 for protected file '{f_str}'")
+
     for d_str, spec in datasets.items():
-        if not isinstance(spec, dict) or "row_count" not in spec or "columns" not in spec:
+        if not isinstance(spec, dict):
             raise DiffSealError(f"Manifest '{manifest_path}' has malformed dataset entry '{d_str}'")
+        if not isinstance(spec.get("row_count"), int) or isinstance(spec.get("row_count"), bool) or spec["row_count"] < 0:
+            raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' missing valid integer 'row_count'")
+        cols = spec.get("columns")
+        if not isinstance(cols, dict):
+            raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' missing 'columns' dict")
+        imm_cols = spec.get("immutable", [])
+        if not isinstance(imm_cols, list) or not all(isinstance(c, str) for c in imm_cols):
+            raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' has invalid 'immutable' list")
+        key_col = spec.get("key")
+        ignore_order = bool(spec.get("ignore_order", False))
+
+        if sv == 2 and key_col is not None:
+            kr = spec.get("keyed_rows")
+            if not isinstance(kr, dict):
+                raise DiffSealError(f"Manifest '{manifest_path}': keyed dataset '{d_str}' missing 'keyed_rows' map")
+
+        for c in imm_cols:
+            if c not in cols or not isinstance(cols[c], dict):
+                raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' missing column seal for immutable column '{c}'")
+            if key_col is None:
+                hkey = "sha256_unordered" if ignore_order else "sha256_ordered"
+                if not _is_sha256_hex(cols[c].get(hkey)):
+                    raise DiffSealError(
+                        f"Manifest '{manifest_path}': dataset '{d_str}' immutable column '{c}' missing valid '{hkey}'"
+                    )
+        if sv == 2 and key_col is None and ignore_order and len(imm_cols) >= 2:
+            if not _is_sha256_hex(spec.get("joint_sha256_unordered")):
+                raise DiffSealError(
+                    f"Manifest '{manifest_path}': dataset '{d_str}' missing valid 'joint_sha256_unordered'"
+                )
 
 
 def git_repo_root(cwd: Optional[Path] = None) -> Optional[Path]:
@@ -1162,10 +1399,6 @@ def git_repo_root(cwd: Optional[Path] = None) -> Optional[Path]:
 
 
 def read_git_staged_bytes(rel_or_path: str, cwd: Optional[Path] = None) -> Tuple[str, Optional[bytes]]:
-    """
-    Return (status, bytes) for a path in the Git staging index.
-    status: 'staged' (blob read from index), 'deleted_in_index', or 'untracked'
-    """
     root = git_repo_root(cwd)
     if root is None:
         raise DiffSealError("--staged requires a git repository")
@@ -1175,7 +1408,6 @@ def read_git_staged_bytes(rel_or_path: str, cwd: Optional[Path] = None) -> Tuple
     except ValueError:
         git_rel = Path(rel_or_path).as_posix()
 
-    # Check index first
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", "show", f":{git_rel}"],
         cwd=str(root),
@@ -1184,7 +1416,6 @@ def read_git_staged_bytes(rel_or_path: str, cwd: Optional[Path] = None) -> Tuple
     if proc.returncode == 0:
         return "staged", proc.stdout
 
-    # Check whether file exists in HEAD (meaning staged for deletion!)
     head_proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", "cat-file", "-e", f"HEAD:{git_rel}"],
         cwd=str(root),
@@ -1193,6 +1424,31 @@ def read_git_staged_bytes(rel_or_path: str, cwd: Optional[Path] = None) -> Tuple
     if head_proc.returncode == 0:
         return "deleted_in_index", None
     return "untracked", None
+
+
+def list_staged_added_files(cwd: Optional[Path] = None) -> List[str]:
+    proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=A"],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def load_manifest_protected_globs(manifest_path: Path) -> List[str]:
+    """Read protected_globs from an existing valid manifest so hooks/audits share the same protected boundaries (P0-4)."""
+    if not manifest_path.is_file():
+        return []
+    try:
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(m, dict) and isinstance(m.get("protected_globs"), list):
+            return [str(x).strip() for x in m["protected_globs"] if str(x).strip()]
+    except Exception:
+        pass
+    return []
 
 
 def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, Any]:
@@ -1205,6 +1461,14 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
         raise DiffSealError(f"Invalid manifest JSON '{manifest_path}': {exc}") from exc
     validate_manifest_schema(manifest, manifest_path)
 
+    sv = manifest["schema_version"]
+    legacy_v1 = (sv == 1)
+    warnings: List[str] = []
+    if legacy_v1:
+        warnings.append(
+            "Manifest uses legacy schema v1 (untyped v1.0.0 hashes). Re-seal with `diffseal seal ... --force` for typed/keyed protection."
+        )
+
     violations: List[Dict[str, Any]] = []
     checked_datasets = 0
     checked_protected = 0
@@ -1216,10 +1480,8 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
         imm_cols = spec.get("immutable", [])
         key_col = spec.get("key")
         ignore_order = bool(spec.get("ignore_order", False))
-        min_ratio = float(spec.get("min_len_ratio", 0.0))
-        delta = int(spec.get("allow_row_delta", 0))
+        min_ratio, delta = validate_numeric_args(spec.get("min_len_ratio", 0.0), spec.get("allow_row_delta", 0))
 
-        # P0 #1: In --staged mode, read dataset directly from Git staging index!
         if staged:
             st, blob = read_git_staged_bytes(d_str)
             if st == "deleted_in_index":
@@ -1254,14 +1516,15 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                 ignore_order=ignore_order,
                 min_len_ratio=min_ratio,
                 source_name=d_str,
+                legacy_v1_hashing=legacy_v1,
             )
         except DiffSealError as exc:
-            # Missing required column or duplicate key in mutated output is a violation!
-            if "duplicate primary key" in str(exc) or "missing primary key" in str(exc):
-                violations.append({"code": "KEY_INTEGRITY_VIOLATION", "path": d_str, "message": str(exc)})
+            msg = str(exc)
+            if "duplicate primary key" in msg or "missing/empty primary key" in msg:
+                violations.append({"code": "DUPLICATE_KEY" if "duplicate" in msg else "SILENT_EMPTY_FIELD", "path": d_str, "message": msg})
                 continue
-            if "column(s) not found" in str(exc):
-                violations.append({"code": "COLUMNS_DROPPED", "path": d_str, "message": str(exc)})
+            if "column(s) not found" in msg:
+                violations.append({"code": "COLUMNS_DROPPED", "path": d_str, "message": msg})
                 continue
             raise
 
@@ -1274,29 +1537,39 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                 "message": f"{d_str}: row count drifted {raw_n} -> {out_n} (allowed delta: {delta})",
             })
 
-        dropped_keys = sorted(set(spec.get("keys", [])) - set(actual_seal.get("keys", [])))
-        if dropped_keys:
+        dropped_cols = sorted(set(spec.get("keys", [])) - set(actual_seal.get("keys", [])))
+        if dropped_cols:
             violations.append({
                 "code": "COLUMNS_DROPPED",
                 "path": d_str,
-                "dropped": dropped_keys,
-                "message": f"{d_str}: columns dropped ({', '.join(dropped_keys)})",
+                "dropped": dropped_cols,
+                "message": f"{d_str}: columns dropped ({', '.join(dropped_cols)})",
             })
 
-        if key_col and "key_set_sha256" in spec and delta == 0:
-            if actual_seal.get("key_set_sha256") != spec["key_set_sha256"]:
-                violations.append({
-                    "code": "KEY_SET_MISMATCH",
-                    "path": d_str,
-                    "column": key_col,
-                    "message": f"{d_str}:{key_col}: primary key set changed",
-                })
+        # P0-1 & P0-2: Keyed manifests delegate directly to the SAME unified _check_keyed_records engine as `data verify --key`!
+        if key_col and "keyed_rows" in spec:
+            inspected = list(dict.fromkeys([*spec.get("keys", []), *req_cols, *imm_cols]))
+            violations.extend(
+                _check_keyed_records(
+                    spec["keyed_rows"],
+                    actual_seal["keyed_rows"],
+                    key_col=key_col,
+                    inspected_cols=inspected,
+                    req_set=set(req_cols),
+                    imm_list=imm_cols,
+                    allow_row_delta=delta,
+                    min_len_ratio=min_ratio,
+                    check_placeholders=True,
+                    path_prefix=d_str,
+                )
+            )
+            continue
 
+        # Unkeyed manifest verification (streaming O(1) stats + histogram + typed/v1 hashes)
         req_set = set(req_cols)
         imm_set = set(imm_cols)
         for col, expected in spec.get("columns", {}).items():
             actual = actual_seal["columns"].get(col, {"non_empty": 0, "total_chars": 0, "min_len": 0, "placeholder_counts": {}})
-            # P1 #4: Compare empty-count increase (not raw non-empty count!) so --allow-row-delta filtering never false-positives
             raw_empty = raw_n - expected["non_empty"]
             out_empty = out_n - actual["non_empty"]
             if col in req_set and out_empty > 0:
@@ -1314,7 +1587,6 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                     "message": f"{d_str}:{col}: empty rows increased {raw_empty} -> {out_empty}",
                 })
 
-            # Placeholder multiset increase check (supports both v1 placeholder_count and v2 placeholder_counts)
             if "placeholder_counts" in expected:
                 exp_ph = Counter(expected["placeholder_counts"])
                 act_ph = Counter(actual.get("placeholder_counts", {}))
@@ -1340,12 +1612,22 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                         "message": f"{d_str}:{col}: {added_n} new placeholder marker(s) detected",
                     })
 
-            # P1 #2: Check min_len & p10_len collapse in addition to total_chars!
             if min_ratio > 0.0:
                 exp_min = expected.get("min_len", 0)
                 act_min = actual.get("min_len", 0)
-                exp_p10 = expected.get("p10_len", 0)
-                act_p10 = actual.get("p10_len", 0)
+                exp_hist = expected.get("len_hist")
+                act_hist = actual.get("len_hist")
+                hist_shrank = False
+                if isinstance(exp_hist, list) and isinstance(act_hist, list) and len(exp_hist) == len(act_hist) and delta == 0:
+                    # Check cumulative count in lower buckets increased significantly (strictly more short rows than sealed!)
+                    cum_exp = 0
+                    cum_act = 0
+                    for b_idx in range(1, len(exp_hist)):
+                        cum_exp += exp_hist[b_idx]
+                        cum_act += act_hist[b_idx]
+                        if cum_act > cum_exp:
+                            hist_shrank = True
+                            break
                 if exp_min >= 12 and act_min > 0 and (act_min / exp_min) < min_ratio:
                     violations.append({
                         "code": "SILENT_TRUNCATION",
@@ -1353,12 +1635,12 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                         "column": col,
                         "message": f"{d_str}:{col}: min row length collapsed {exp_min} -> {act_min} chars ({act_min/exp_min:.1%} < {min_ratio:.0%})",
                     })
-                elif exp_p10 >= 12 and act_p10 > 0 and (act_p10 / exp_p10) < min_ratio:
+                elif hist_shrank:
                     violations.append({
                         "code": "SILENT_TRUNCATION",
                         "path": d_str,
                         "column": col,
-                        "message": f"{d_str}:{col}: p10 row length collapsed {exp_p10} -> {act_p10} chars ({act_p10/exp_p10:.1%} < {min_ratio:.0%})",
+                        "message": f"{d_str}:{col}: length histogram shifted downward (short-row count increased; use --key for exact per-row enforcement)",
                     })
                 elif expected["total_chars"] >= 20 and delta == 0 and (actual["total_chars"] / expected["total_chars"]) < min_ratio:
                     ratio = actual["total_chars"] / expected["total_chars"]
@@ -1370,7 +1652,7 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                     })
 
             if col in imm_set:
-                hkey = "sha256_unordered" if (ignore_order or key_col) else "sha256_ordered"
+                hkey = "sha256_unordered" if ignore_order else "sha256_ordered"
                 if actual.get(hkey) != expected.get(hkey):
                     violations.append({
                         "code": "HASH_MISMATCH",
@@ -1378,7 +1660,7 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                         "column": col,
                         "raw_sha256": str(expected.get(hkey, ""))[:12],
                         "out_sha256": str(actual.get(hkey, ""))[:12],
-                        "message": f"{d_str}:{col}: HASH_MISMATCH ({str(expected.get(hkey,''))[:12]} != {str(actual.get(hkey,''))[:12]})",
+                        "message": f"{d_str}:{col}: HASH_MISMATCH ({str(expected.get(hkey, ''))[:12]} != {str(actual.get(hkey, ''))[:12]})",
                     })
 
         if "joint_sha256_unordered" in spec:
@@ -1421,17 +1703,49 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                 "message": f"Protected file modified: {f_str} ({expected_hash[:12]} -> {actual_hash[:12]})",
             })
 
+    # P0-4: Also catch newly created files inside sealed protected_globs directories!
+    sealed_globs = manifest.get("protected_globs", [])
+    if sealed_globs:
+        known_protected = {Path(p).resolve() for p in manifest.get("protected_files", {}) if Path(p).exists()}
+        if staged:
+            for added_f in list_staged_added_files():
+                rule = matches_protected(added_f, sealed_globs)
+                if rule and added_f not in manifest.get("protected_files", {}):
+                    violations.append({
+                        "code": "PROTECTED_PATH_TOUCHED",
+                        "path": added_f,
+                        "rule": rule,
+                        "message": f"New staged file inside sealed protected path '{added_f}' (rule: {rule})",
+                    })
+        else:
+            for g in sealed_globs:
+                gp = Path(g)
+                if gp.is_dir():
+                    for child in sorted(gp.rglob("*")):
+                        if child.is_file() and ".git" not in child.parts and ".diffseal" not in child.parts:
+                            if child.resolve() not in known_protected:
+                                violations.append({
+                                    "code": "PROTECTED_PATH_TOUCHED",
+                                    "path": str(child),
+                                    "rule": g,
+                                    "message": f"New file inside sealed protected directory '{child}' (rule: {g})",
+                                })
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return {
+    out: Dict[str, Any] = {
         "ok": len(violations) == 0,
         "command": "verify",
         "manifest": str(manifest_path),
+        "schema_version": sv,
         "staged": staged,
         "checked_datasets": checked_datasets,
         "checked_protected_files": checked_protected,
         "elapsed_ms": elapsed_ms,
         "violations": violations,
     }
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def is_test_path(rel_path: str) -> bool:
@@ -1458,7 +1772,6 @@ def matches_protected(rel_path: str, patterns: Sequence[str]) -> Optional[str]:
 
 
 def unquote_git_path(raw: str) -> str:
-    """Decode Git C-style quoted/octal-escaped paths (e.g. CJK filenames in patch files)."""
     s = raw.strip()
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
         inner = s[1:-1]
@@ -1485,7 +1798,6 @@ def unquote_git_path(raw: str) -> str:
 
 
 def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
-    """Parse unified git diff tracking BOTH a_path & b_path (renames/deletions) and per-hunk additions."""
     files: List[Dict[str, Any]] = []
     cur: Optional[Dict[str, Any]] = None
     cur_hunk_added: List[str] = []
@@ -1495,7 +1807,6 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
             if cur is not None and cur_hunk_added:
                 cur["added_hunks"].append(cur_hunk_added)
             cur_hunk_added = []
-            # Fallback parse; refined by --- / +++ / rename from / rename to lines
             m = re.match(r'^diff --git ("[^"]+"|\S+) ("[^"]+"|\S+)$', line)
             a_p = unquote_git_path(m.group(1)) if m else ""
             b_p = unquote_git_path(m.group(2)) if m else ""
@@ -1521,10 +1832,7 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
             elif line.startswith("+++ "):
                 p = unquote_git_path(line[4:])
                 cur["b_path"] = p
-                if p != "/dev/null":
-                    cur["path"] = p
-                else:
-                    cur["path"] = cur["a_path"]
+                cur["path"] = p if p != "/dev/null" else cur["a_path"]
             elif line.startswith("@@ "):
                 if cur_hunk_added:
                     cur["added_hunks"].append(cur_hunk_added)
@@ -1574,10 +1882,8 @@ def scan_lines_for_test_weakening(
     added_lines: Sequence[str],
     removed_lines: Sequence[str],
 ) -> List[Dict[str, Any]]:
-    """Heuristic test-weakening scanner with comment filtering, net-skip counting, and multiline swallow detection."""
     findings: List[Dict[str, Any]] = []
 
-    # Net skip counting (ignores comment-only lines & avoids false positives when moving existing skip decorators)
     added_skip_hits: List[Tuple[str, str]] = []
     removed_skip_count = 0
     for ln in removed_lines:
@@ -1621,7 +1927,6 @@ def scan_lines_for_test_weakening(
                 "message": f"{path}: introduced {label} -> {snippet[:80]}",
             })
 
-    # P1 #5: Multiline Python `except:\n    pass` and JS `catch (e) {\n}` detection across consecutive hunk lines
     for hunk in added_hunks:
         non_blank = [ln for ln in hunk if ln.strip() and not COMMENT_LINE_PATTERN.match(ln)]
         for i in range(len(non_blank) - 1):
@@ -1671,16 +1976,13 @@ def audit_diff_text(
     violations: List[Dict[str, Any]] = []
 
     for f in parsed:
-        # P0 #7: Check BOTH a_path (deletions / moves OUT of protected dir!) AND b_path (edits / moves INTO protected dir)
-        candidate_paths = []
+        candidate_paths: List[str] = []
         for p in (f.get("a_path", ""), f.get("b_path", "")):
             if p and p != "/dev/null" and p not in candidate_paths:
                 candidate_paths.append(p)
-        matched_any = False
         for cp in candidate_paths:
             rule = matches_protected(cp, protect_patterns)
             if rule:
-                matched_any = True
                 kind = "moved/deleted" if cp == f.get("a_path") and f.get("b_path") != cp else "edited"
                 violations.append({
                     "code": "PROTECTED_PATH_TOUCHED",
@@ -1696,7 +1998,6 @@ def audit_diff_text(
                 scan_lines_for_test_weakening(disp_path, f["added_hunks"], f["added"], f["removed"])
             )
 
-    # P0 #7: Check untracked files inside protected directories (and new untracked test files)
     base_dir = Path(cwd) if cwd else Path.cwd()
     for uf in untracked_files:
         rule = matches_protected(uf, protect_patterns)
@@ -1723,9 +2024,69 @@ def audit_diff_text(
     }
 
 
-def hook_snippet(target: str, manifest: str = DEFAULT_MANIFEST, protect: str = "tests/,eval/,data/raw/") -> str:
+def _dedup_violations(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen = set()
+    out: List[Dict[str, Any]] = []
+    for v in items:
+        sig = (v.get("code"), v.get("path"), v.get("column"), v.get("message"))
+        if sig not in seen:
+            seen.add(sig)
+            out.append(v)
+    return out
+
+
+def run_unified_repo_check(
+    *,
+    manifest_path: Path,
+    protect_patterns: Sequence[str],
+    check_worktree: bool,
+    check_staged: bool,
+    scan_tests: bool = True,
+) -> Dict[str, Any]:
+    """
+    SINGLE unified repo + manifest verification path shared by `hook pre-commit`,
+    `hook claude-stop`, and `verify --git-diff` (fixes P0-4 completely!).
+    Automatically merges `protected_globs` from manifest + config + CLI flags.
+    """
+    t0 = time.perf_counter()
+    merged_protect = list(dict.fromkeys([*protect_patterns, *load_manifest_protected_globs(manifest_path)]))
+    violations: List[Dict[str, Any]] = []
+    files_inspected = 0
+    in_git = git_repo_root() is not None
+
+    if in_git:
+        if check_worktree:
+            wt_diff = read_git_diff(staged=False)
+            untracked = list_untracked_files()
+            wt_res = audit_diff_text(wt_diff, protect_patterns=merged_protect, scan_tests=scan_tests, untracked_files=untracked)
+            files_inspected += wt_res["files_inspected"]
+            violations.extend(wt_res["violations"])
+        if check_staged:
+            st_diff = read_git_diff(staged=True)
+            st_res = audit_diff_text(st_diff, protect_patterns=merged_protect, scan_tests=scan_tests)
+            files_inspected += st_res["files_inspected"]
+            violations.extend(st_res["violations"])
+
+    if manifest_path.is_file():
+        if check_worktree:
+            m_wt = verify_manifest(manifest_path, staged=False)
+            violations.extend(m_wt["violations"])
+        if check_staged and in_git:
+            m_st = verify_manifest(manifest_path, staged=True)
+            violations.extend(m_st["violations"])
+
+    deduped = _dedup_violations(violations)
+    return {
+        "ok": len(deduped) == 0,
+        "files_inspected": files_inspected,
+        "protect_patterns": merged_protect,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "violations": deduped,
+    }
+
+
+def hook_snippet(target: str, manifest: str = DEFAULT_MANIFEST, protect: str = ",".join(DEFAULT_PROTECT)) -> str:
     if target == "git":
-        # P0 #1 (verify --staged) + P0 #2 (fail-closed when CLI missing unless DIFFSEAL_ALLOW_MISSING=1)
         return f"""#!/usr/bin/env sh
 # Installed by diffseal v{__version__}
 set -eu
@@ -1746,13 +2107,9 @@ else
   exit 1
 fi
 
-$CMD diff audit --staged --protect "{protect}"
-if [ -f "{manifest}" ]; then
-  $CMD verify --manifest "{manifest}" --staged
-fi
+$CMD hook pre-commit --manifest "{manifest}" --protect "{protect}"
 """
     if target == "claude":
-        # P0 #3: Official Claude Code Stop hook protocol — invokes `hook claude-stop` (exit 2 + stderr blocks Stop)
         cmd = (
             "sh -c '"
             "if command -v diffseal >/dev/null 2>&1; then CMD=\"diffseal\"; "
@@ -1791,7 +2148,6 @@ def install_git_hook(repo_root: Path, content: str, *, dry_run: bool = False, ba
     if not git_dir.is_dir():
         raise DiffSealError(f"Not a git repository (missing {git_dir})")
 
-    # Respect core.hooksPath if configured
     hp = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=str(repo_root), capture_output=True, text=True)
     if hp.returncode == 0 and hp.stdout.strip():
         hooks_dir = Path(hp.stdout.strip())
@@ -1839,10 +2195,9 @@ def run_claude_stop_hook(
     stdin_text: Optional[str] = None,
 ) -> int:
     """
-    Official Claude Code Stop hook handler:
-    - Reads hook payload from stdin and honors `stop_hook_active` loop guard (unless --strict-loop).
-    - Audits working tree diff + staged diff + untracked protected files + sealed manifest (if present).
-    - Blocks Stop with exit code 2 + concise stderr instructions (or JSON decision block if --json-decision).
+    Official Claude Code Stop hook handler (P0-4 unified):
+    Checks worktree diff + staged diff + untracked protected files + BOTH worktree & staged manifest!
+    Auto-merges manifest `protected_globs`. Exits 2 + stderr on block (or JSON decision with exit 0).
     """
     payload_txt = stdin_text
     if payload_txt is None and not sys.stdin.isatty():
@@ -1861,31 +2216,18 @@ def run_claude_stop_hook(
             pass
 
     if stop_hook_active and not strict_loop:
-        # Official loop-guard: allow Claude to stop on repeated Stop hook trigger to prevent infinite loops
         return 0
 
-    violations: List[Dict[str, Any]] = []
-    if git_repo_root() is not None:
-        wt_diff = read_git_diff(staged=False)
-        st_diff = read_git_diff(staged=True)
-        untracked = list_untracked_files()
-        wt_res = audit_diff_text(wt_diff, protect_patterns=protect_patterns, untracked_files=untracked)
-        st_res = audit_diff_text(st_diff, protect_patterns=protect_patterns)
-        # Deduplicate identical violations across worktree & staged views
-        seen = set()
-        for v in [*wt_res["violations"], *st_res["violations"]]:
-            sig = (v.get("code"), v.get("path"), v.get("message"))
-            if sig not in seen:
-                seen.add(sig)
-                violations.append(v)
-
-    if manifest_path.is_file():
-        m_res = verify_manifest(manifest_path, staged=False)
-        violations.extend(m_res["violations"])
-
-    if not violations:
+    res = run_unified_repo_check(
+        manifest_path=manifest_path,
+        protect_patterns=protect_patterns,
+        check_worktree=True,
+        check_staged=True,
+    )
+    if res["ok"]:
         return 0
 
+    violations = res["violations"]
     lines = [f"[diffseal] Blocked Stop — {len(violations)} integrity violation(s) must be resolved:"]
     for v in violations[:10]:
         lines.append(f"  - [{v['code']}] {v['message']}")
@@ -1905,7 +2247,6 @@ def run_doctor(manifest_str: str, config_path: Optional[str] = None) -> Dict[str
     git_ok = subprocess.run(["git", "--version"], capture_output=True).returncode == 0
     root = git_repo_root() if git_ok else None
 
-    # Config check
     cfg_p = Path(config_path) if config_path else Path(DEFAULT_CONFIG)
     cfg_status = "not found"
     cfg_ok = True
@@ -1917,7 +2258,6 @@ def run_doctor(manifest_str: str, config_path: Optional[str] = None) -> Dict[str
             cfg_status = f"invalid: {exc}"
             cfg_ok = False
 
-    # Manifest check
     mp = Path(manifest_str)
     manifest_status = "not found"
     manifest_ok = True
@@ -1930,7 +2270,6 @@ def run_doctor(manifest_str: str, config_path: Optional[str] = None) -> Dict[str
             manifest_status = f"invalid: {exc}"
             manifest_ok = False
 
-    # Git hook effective check (respects core.hooksPath + executable bit!)
     hooks_path_override = None
     hook_target = Path(".git/hooks/pre-commit")
     if root is not None:
@@ -1945,11 +2284,8 @@ def run_doctor(manifest_str: str, config_path: Optional[str] = None) -> Dict[str
     hook_installed = hook_target.is_file() and "diffseal" in hook_target.read_text(encoding="utf-8", errors="ignore")
     hook_executable = hook_installed and os.access(hook_target, os.X_OK)
 
-    # Claude Code settings check
     claude_cfg = Path(".claude/settings.json")
-    claude_hook = False
-    if claude_cfg.is_file():
-        claude_hook = "diffseal" in claude_cfg.read_text(encoding="utf-8", errors="ignore")
+    claude_hook = claude_cfg.is_file() and "diffseal" in claude_cfg.read_text(encoding="utf-8", errors="ignore")
 
     return {
         "ok": cfg_ok and manifest_ok,
@@ -1981,6 +2317,9 @@ def emit(result: Dict[str, Any], as_json: bool) -> int:
     ok = result.get("ok", True)
     ms = result.get("elapsed_ms")
     ms_str = f" · {ms:.1f} ms" if isinstance(ms, (int, float)) else ""
+
+    for w in result.get("warnings", []):
+        print(f"[diffseal warning] {w}", file=sys.stderr)
 
     if cmd == "doctor":
         print(f"diffseal v{result['version']} · Python {result['python']} · git={result['git_available']} · cli_on_path={result['cli_on_path']}")
@@ -2014,6 +2353,8 @@ def emit(result: Dict[str, Any], as_json: bool) -> int:
             print(f"[VERIFIED · EXIT 0] {result['out_rows']} rows intact{h_str}{ms_str}")
         elif cmd == "diff.audit":
             print(f"[VERIFIED · EXIT 0] {result['files_inspected']} file(s) clean{ms_str}")
+        elif cmd == "hook.pre-commit":
+            print(f"[VERIFIED · EXIT 0] staged commit clean ({result['files_inspected']} file(s)){ms_str}")
         else:
             stg = " [staged]" if result.get("staged") else ""
             print(
@@ -2030,7 +2371,7 @@ def emit(result: Dict[str, Any], as_json: bool) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = JsonFriendlyArgumentParser(
         prog="diffseal",
         description="Zero-dependency deterministic guardrails against silent AI-agent data stripping and test weakening.",
     )
@@ -2038,19 +2379,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default=None, help=f"Optional config file path (auto-loads {DEFAULT_CONFIG} if present)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # doctor
     p_doc = sub.add_parser("doctor", help="Check local environment, config, manifest validity, and effective hooks")
     p_doc.add_argument("--manifest", default=None)
     p_doc.add_argument("--json", action="store_true")
 
-    # data
     p_data = sub.add_parser("data", help="Verify before/after dataset transformations")
     data_sub = p_data.add_subparsers(dest="data_cmd", required=True)
     p_dv = data_sub.add_parser("verify", help="Compare raw dataset against agent-produced output")
     p_dv.add_argument("raw", help="Original input dataset (JSONL/JSON/CSV/TSV)")
     p_dv.add_argument("out", help="Agent-produced output dataset")
     p_dv.add_argument("--format", default="auto", choices=["auto", "jsonl", "json", "csv", "tsv"])
-    p_dv.add_argument("--key", default=None, help="Primary key column/dot-path for cross-row alignment and uniqueness check")
+    p_dv.add_argument("--key", default=None, help="Primary key column/dot-path for strict per-row alignment and uniqueness")
     p_dv.add_argument("--require", default=None, help="Comma-separated required non-empty columns/dot-paths")
     p_dv.add_argument("--immutable", default=None, help="Comma-separated SHA-256 locked columns/dot-paths")
     p_dv.add_argument("--ignore-order", action="store_true", default=None, help="Compare immutable columns as multisets (with joint tuple hash)")
@@ -2060,11 +2399,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dv.add_argument("--no-key-check", action="store_true", help="Allow dropping top-level columns")
     p_dv.add_argument("--json", action="store_true")
 
-    # seal
     p_seal = sub.add_parser("seal", help="Create cryptographic + invariant manifest before an agent runs")
     p_seal.add_argument("datasets", nargs="*", help="Dataset files to seal")
     p_seal.add_argument("--protect", default=None, help="Comma-separated protected files or directories")
-    p_seal.add_argument("--key", default=None, help="Primary key column/dot-path for key-bound hashing")
+    p_seal.add_argument("--key", default=None, help="Primary key column/dot-path for strict per-row manifest verification")
     p_seal.add_argument("--require", default=None, help="Comma-separated required non-empty dataset columns")
     p_seal.add_argument("--immutable", default=None, help="Comma-separated SHA-256 locked dataset columns")
     p_seal.add_argument("--ignore-order", action="store_true", default=None)
@@ -2075,14 +2413,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_seal.add_argument("--force", action="store_true", help="Explicitly allow overwriting an existing/readonly manifest")
     p_seal.add_argument("--json", action="store_true")
 
-    # verify
     p_ver = sub.add_parser("verify", help="Verify datasets and protected files against a seal manifest")
     p_ver.add_argument("--manifest", default=None)
     p_ver.add_argument("--staged", action="store_true", help="Verify exact blobs staged in Git index (for pre-commit)")
     p_ver.add_argument("--git-diff", action="store_true", help="Also run diff audit (staged if --staged else working tree)")
     p_ver.add_argument("--json", action="store_true")
 
-    # diff
     p_diff = sub.add_parser("diff", help="Audit git diffs for protected path edits and test weakening")
     diff_sub = p_diff.add_subparsers(dest="diff_cmd", required=True)
     p_da = diff_sub.add_parser("audit", help="Scan git diff or patch file")
@@ -2090,12 +2426,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_da.add_argument("--base", default=None, help="Compare against git ref/commit (e.g. origin/main)")
     p_da.add_argument("--diff-file", default=None, help="Read unified diff from a file instead of running git")
     p_da.add_argument("--protect", default=None, help="Comma-separated protected paths/globs (e.g. tests/,eval/,data/raw/)")
+    p_da.add_argument("--manifest", default=None, help="Optional manifest whose protected_globs are also enforced")
     p_da.add_argument("--no-test-scan", action="store_true", help="Skip test-weakening scanner")
     p_da.add_argument("--no-untracked", action="store_true", help="Skip scanning untracked working-tree files")
     p_da.add_argument("--all-files", action="store_true", help="Apply skip/assertion/swallow scan to all diff files")
     p_da.add_argument("--json", action="store_true")
 
-    # hook
     p_hook = sub.add_parser("hook", help="Print, install, or execute Git / Claude Code / AGENTS.md guardrails")
     hook_sub = p_hook.add_subparsers(dest="hook_cmd", required=True)
     p_hp = hook_sub.add_parser("print", help="Print ready-to-use hook or instruction snippet")
@@ -2112,6 +2448,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hi.add_argument("--backup", action="store_true")
     p_hi.add_argument("--json", action="store_true")
 
+    p_hpre = hook_sub.add_parser("pre-commit", help="Run unified staged diff + staged manifest check for Git pre-commit")
+    p_hpre.add_argument("--manifest", default=None)
+    p_hpre.add_argument("--protect", default=None)
+    p_hpre.add_argument("--json", action="store_true")
+
     p_hc = hook_sub.add_parser("claude-stop", help="Run as Claude Code Stop hook (exits 2 + stderr on block)")
     p_hc.add_argument("--manifest", default=None)
     p_hc.add_argument("--protect", default=None)
@@ -2122,14 +2463,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    wants_json_early = "--json" in raw_argv
     parser = build_parser()
-    args = parser.parse_args(argv)
-    as_json = getattr(args, "json", False)
 
     try:
+        args = parser.parse_args(raw_argv)
+        as_json = getattr(args, "json", False)
+
         cfg = load_config(args.config)
         manifest_default = cfg.get("manifest", DEFAULT_MANIFEST)
-        protect_default = ",".join(parse_csv_list(cfg.get("protect"))) or "tests/,eval/,data/raw/"
+        cfg_protect = parse_csv_list(cfg.get("protect"))
+        protect_default = ",".join(cfg_protect) if cfg_protect else ",".join(DEFAULT_PROTECT)
 
         if args.cmd == "doctor":
             res = run_doctor(args.manifest or manifest_default, config_path=args.config)
@@ -2144,8 +2489,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 immutable_cols=parse_csv_list(args.immutable if args.immutable is not None else cfg.get("immutable")),
                 key_col=args.key if args.key is not None else cfg.get("key"),
                 ignore_order=args.ignore_order if args.ignore_order is not None else bool(cfg.get("ignore_order", False)),
-                allow_row_delta=args.allow_row_delta if args.allow_row_delta is not None else int(cfg.get("allow_row_delta", 0)),
-                min_len_ratio=args.min_len_ratio if args.min_len_ratio is not None else float(cfg.get("min_len_ratio", 0.0)),
+                allow_row_delta=args.allow_row_delta if args.allow_row_delta is not None else cfg.get("allow_row_delta", 0),
+                min_len_ratio=args.min_len_ratio if args.min_len_ratio is not None else cfg.get("min_len_ratio", 0.0),
                 check_placeholders=not args.no_placeholders,
                 check_keys=not args.no_key_check,
             )
@@ -2157,7 +2502,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not args.datasets and not prot:
                 raise DiffSealError("Provide at least one dataset path or --protect paths to seal.")
             mpath = Path(args.manifest or manifest_default)
-            # P0 #5: Refuse to overwrite existing / readonly manifest without --force!
             if mpath.exists() and not args.force:
                 kind = "readonly " if not os.access(mpath, os.W_OK) else ""
                 raise DiffSealError(f"Existing {kind}manifest found at '{mpath}'. Pass --force to replace it.")
@@ -2168,8 +2512,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 immutable_cols=parse_csv_list(args.immutable if args.immutable is not None else cfg.get("immutable")),
                 key_col=args.key if args.key is not None else cfg.get("key"),
                 ignore_order=args.ignore_order if args.ignore_order is not None else bool(cfg.get("ignore_order", False)),
-                min_len_ratio=args.min_len_ratio if args.min_len_ratio is not None else float(cfg.get("min_len_ratio", 0.0)),
-                allow_row_delta=args.allow_row_delta if args.allow_row_delta is not None else int(cfg.get("allow_row_delta", 0)),
+                min_len_ratio=args.min_len_ratio if args.min_len_ratio is not None else cfg.get("min_len_ratio", 0.0),
+                allow_row_delta=args.allow_row_delta if args.allow_row_delta is not None else cfg.get("allow_row_delta", 0),
             )
             mpath.parent.mkdir(parents=True, exist_ok=True)
             if mpath.exists() and not os.access(mpath, os.W_OK):
@@ -2192,21 +2536,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             mpath = Path(args.manifest or manifest_default)
             res = verify_manifest(mpath, staged=args.staged)
             if args.git_diff:
-                manifest = json.loads(mpath.read_text(encoding="utf-8"))
+                merged_protect = list(dict.fromkeys([*cfg_protect, *load_manifest_protected_globs(mpath)]))
                 diff_txt = read_git_diff(staged=args.staged)
                 untracked = [] if args.staged else list_untracked_files()
-                d_res = audit_diff_text(
-                    diff_txt,
-                    protect_patterns=manifest.get("protected_globs", []),
-                    untracked_files=untracked,
-                )
+                d_res = audit_diff_text(diff_txt, protect_patterns=merged_protect, untracked_files=untracked)
                 res["diff_files_inspected"] = d_res["files_inspected"]
-                res["violations"].extend(d_res["violations"])
+                res["violations"] = _dedup_violations([*res["violations"], *d_res["violations"]])
                 res["ok"] = len(res["violations"]) == 0
             return emit(res, as_json)
 
         if args.cmd == "diff" and args.diff_cmd == "audit":
-            protect_pats = parse_csv_list(args.protect if args.protect is not None else cfg.get("protect"))
+            mpath = Path(args.manifest or manifest_default)
+            base_protect = parse_csv_list(args.protect if args.protect is not None else cfg.get("protect"))
+            protect_pats = list(dict.fromkeys([*base_protect, *load_manifest_protected_globs(mpath)]))
             untracked: List[str] = []
             if args.diff_file:
                 p = Path(args.diff_file)
@@ -2217,7 +2559,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 diff_txt = read_git_diff(staged=args.staged, base=args.base)
                 if not args.staged and not args.base and not args.no_untracked:
                     untracked = list_untracked_files()
-            scan_tests = (not args.no_test_scan) if args.no_test_scan else bool(cfg.get("scan_tests", True))
+            scan_tests = False if args.no_test_scan else bool(cfg.get("scan_tests", True))
             res = audit_diff_text(
                 diff_txt,
                 protect_patterns=protect_pats,
@@ -2237,6 +2579,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 snippet = hook_snippet("git", manifest=m_arg, protect=p_arg)
                 res = install_git_hook(Path(args.repo), snippet, dry_run=args.dry_run, backup=args.backup)
                 return emit(res, as_json)
+            if args.hook_cmd == "pre-commit":
+                res = run_unified_repo_check(
+                    manifest_path=Path(m_arg),
+                    protect_patterns=parse_csv_list(p_arg),
+                    check_worktree=False,
+                    check_staged=True,
+                )
+                res["command"] = "hook.pre-commit"
+                return emit(res, as_json)
             if args.hook_cmd == "claude-stop":
                 return run_claude_stop_hook(
                     manifest_path=Path(m_arg),
@@ -2247,7 +2598,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         raise DiffSealError("Unhandled command")
     except DiffSealError as exc:
-        if as_json:
+        if wants_json_early:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
             print(f"[diffseal error] {exc}", file=sys.stderr)
