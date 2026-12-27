@@ -1,34 +1,65 @@
-# diffseal
+<div align="center">
 
-**Trust model capability. Verify only with deterministic code.**
+<img src="assets/hero-banner.svg" alt="diffseal — Trust model capability. Verify only with deterministic code." width="100%" />
 
-A zero-dependency Python 3.9+ CLI, fail-closed Git / Claude Code hook, and Agent Skill (`SKILL.md`) that catches silent AI-agent data stripping, placeholder redaction, truncation, type coercion, cross-row swaps, unauthorized edits to protected paths, and test weakening — offline in milliseconds.
+<br />
 
-**English** · [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Deterministic vs Heuristic](#deterministic-vs-heuristic-checks) · [Hooks](#hooks-git--claude-code--agentsmd) · [Benchmarks](#reproducible-benchmark) · [Boundaries](#boundaries)
+<p>
+  <a href="https://github.com/Aviatorxx/diffseal/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aviatorxx/diffseal/tests.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI&color=10B981&labelColor=0F172A" alt="CI Status" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.4.0-06B6D4?style=for-the-badge&logo=semver&logoColor=white&labelColor=0F172A" alt="Release v1.4.0" /></a>
+  <img src="https://img.shields.io/badge/Python-3.9%2B-3B82F6?style=for-the-badge&logo=python&logoColor=white&labelColor=0F172A" alt="Python 3.9+" />
+  <img src="https://img.shields.io/badge/Dependencies-Zero-10B981?style=for-the-badge&logo=checkmarx&logoColor=white&labelColor=0F172A" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/Diff_Parity-20%C3%975_Entrypoints-8B5CF6?style=for-the-badge&logo=git&logoColor=white&labelColor=0F172A" alt="20x5 Differential Parity" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge&logo=opensourceinitiative&logoColor=white&labelColor=0F172A" alt="MIT License" /></a>
+</p>
+
+<p>
+  <strong>English</strong> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#deterministic-vs-ast--heuristic-checks">Verification Guarantees</a> ·
+  <a href="#hooks-git--claude-code--github-ci">Hooks &amp; CI</a> ·
+  <a href="#reproducible-benchmark--memory-complexity">Benchmarks</a> ·
+  <a href="#boundaries">Boundaries</a>
+</p>
+
+</div>
 
 ---
 
-## Why `diffseal` exists
+## <img src="assets/icons/why.svg" width="22" height="22" align="absmiddle" alt="" /> Why `diffseal` exists
 
 When an AI coding or data agent hits an over-sensitive guardrail or drifts mid-task, the worst failure mode isn't a loud refusal — it is **silent tampering followed by a cheerful `Done (Exit 0)`**:
 
-- Stripping sequences or fields to `""` or `[redacted]` with zero warnings during SFT/dataset preprocessing
-- Coercing types (`1` → `"1"`, `null` → `""`), swapping fields across rows, or truncating long values while keeping row counts unchanged
-- Quietly editing `tests/` or `eval/`, renaming files out of protected directories, adding `@pytest.mark.skip`, commenting out `assert` lines, or swallowing exceptions with multiline `except: pass` / `catch {}`
+| Silent Failure Mode | What the Agent Does | How `diffseal` Stops It |
+| --- | --- | --- |
+| **Silent Data Stripping** | Empties sequences/fields to `""`, `null`, deletes a field on one row, or injects `[redacted]` / `[omitted]` | `SILENT_EMPTY_FIELD` & `PLACEHOLDER_SUBSTITUTION` across all columns (even unrequired ones) |
+| **Hidden Corruption** | Coerces types (`1` → `"1"`), swaps fields across rows, or shrinks one row while growing another | Type-safe SHA-256 (`1 != "1"`), `--key` per-row seals, 1.02× zero-FP `len_hist` |
+| **Test & Eval Cheating** | Edits `tests/` / `eval/`, `git mv` out of protected dirs, rewrites `assert x == y` to `assert True`, guts `def test_*(): pass`, or adds `except: pass` / `catch {}` | Protected-path dual-side diff audit, **Python stdlib `ast` semantic audit**, multi-language skip/swallow scanner |
+| **Staged / Re-Seal Bypass** | Stages tampered data while keeping worktree clean, or overwrites local manifest | `git show :<path>` index verification, `DIFFSEAL_MANIFEST` read-only path, **HMAC-SHA256 signing** |
 
-Prompt reminders are probabilistic. `diffseal` puts an **offline, zero-dependency cryptographic & diff gate** outside the model loop.
+Prompt reminders are probabilistic. `diffseal` places an **offline, zero-dependency cryptographic & AST gate** outside the model loop.
 
 ---
 
-## Quick start
+## <img src="assets/icons/layers.svg" width="22" height="22" align="absmiddle" alt="" /> Architecture
 
-### Option 1: Install as an Agent Skill (Claude Code, Codex, Antigravity, Cursor, Hermes, OpenClaw)
+<div align="center">
+  <img src="assets/architecture.svg" alt="diffseal v1.4.0 Unified 5-Entrypoint Deterministic Gate Architecture" width="100%" />
+</div>
+
+---
+
+## <img src="assets/icons/rocket.svg" width="22" height="22" align="absmiddle" alt="" /> Quick start
+
+### Option 1 — Install as an Agent Skill (Claude Code · Codex · Antigravity · Cursor · Hermes · OpenClaw)
 
 ```bash
 npx skills add Aviatorxx/diffseal
 ```
 
-Or without Node.js (conflict-safe shell installer):
+Or without Node.js (conflict-safe shell installer with dry-run & backup):
 
 ```bash
 git clone https://github.com/Aviatorxx/diffseal.git
@@ -37,7 +68,7 @@ cd diffseal
 ./install.sh --target agents --backup
 ```
 
-### Option 2: Run directly or install the CLI (Python 3.9+, zero dependencies)
+### Option 2 — Run directly or install the CLI (Python 3.9+, zero dependencies)
 
 ```bash
 # Run directly with zero installation
@@ -50,24 +81,14 @@ diffseal --version
 
 ---
 
-## Observed CLI output (v1.4.0)
+## <img src="assets/icons/terminal.svg" width="22" height="22" align="absmiddle" alt="" /> Observed CLI output (v1.4.0)
 
-Testing a 1,000-row SFT JSONL dataset where 47 rows (`mut_00418`–`mut_00464`) had `wild_type_seq` and `mutant_seq` silently emptied:
+<div align="center">
+  <img src="assets/terminal-demo.svg" alt="diffseal v1.4.0 Terminal Output Demo" width="100%" />
+</div>
 
-```text
-$ diffseal data verify raw_sft.jsonl out_clean.jsonl \
-    --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=a690ca508819 · 13.8 ms
-
-$ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
-    --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[BLOCKED · EXIT 1] 3 violation(s) caught · 12.4 ms:
-  - [SILENT_EMPTY_FIELD] mutant_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
-  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
-  - [ROW_LINKAGE_MISMATCH] wild_type_seq: immutable value changed/swapped on 47 keyed row(s) (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
-```
-
-Ordered streaming mode (without `--key`, `O(columns)` memory):
+<details>
+<summary><strong>View ordered streaming output (without <code>--key</code>, <code>O(columns)</code> memory)</strong></summary>
 
 ```text
 $ diffseal data verify raw_sft.jsonl out_clean.jsonl \
@@ -82,20 +103,22 @@ $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
   - [HASH_MISMATCH] HASH_MISMATCH(wild_type_seq): 8b6f4ab4dc1d != b3dfcee2d161
 ```
 
+</details>
+
 ### Exit code contract
 
 | Command | `0` | `1` | `2` |
 | --- | --- | --- | --- |
-| Standard CLI (`data verify`, `seal`, `verify`, `diff audit`, `doctor`) | Verified intact | Tampering / invariant violation blocked | Usage, invalid CLI arg/config/manifest, unknown column, empty seal target, malformed CSV, or I/O error |
+| Standard CLI (`data verify`, `seal`, `verify`, `diff audit`, `doctor`) | Verified intact | Tampering, HMAC mismatch, or invariant violation blocked | Usage, invalid CLI arg/config/manifest, unknown column, empty seal target, malformed CSV/JSON, or I/O error |
 | `hook claude-stop` (official Claude Code Stop protocol) | Allow Stop (clean or `stop_hook_active` loop guard) | — | Block Stop + feed violation summary on `stderr` back to Claude |
 
 Every standard command supports `--json` for structured machine parsing (including invalid CLI flags and exit-2 error payloads).
 
 ---
 
-## Deterministic vs Heuristic checks
+## <img src="assets/icons/shield.svg" width="22" height="22" align="absmiddle" alt="" /> Deterministic vs AST & Heuristic checks
 
-`diffseal` clearly separates **cryptographic / structural guarantees** from **heuristic diff scanners**:
+`diffseal` clearly separates **cryptographic / structural guarantees**, **Python AST semantic analysis**, and **cross-language diff heuristics**:
 
 ### 1. Deterministic checks (zero guesswork)
 
@@ -131,9 +154,9 @@ Every standard command supports `--json` for structured machine parsing (includi
 
 ---
 
-## Configuration file (`.diffseal.json`)
+## <img src="assets/icons/sliders.svg" width="22" height="22" align="absmiddle" alt="" /> Configuration file (`.diffseal.json`)
 
-Drop an optional `.diffseal.json` in your repository root so you don't repeat flags (CLI flags override config values):
+Drop an optional `.diffseal.json` in your repository root so you don't repeat flags (hooks read it dynamically on every run; CLI flags merge/override cleanly):
 
 ```json
 {
@@ -148,16 +171,16 @@ Drop an optional `.diffseal.json` in your repository root so you don't repeat fl
 
 ---
 
-## Hooks (Git · Claude Code · AGENTS.md)
+## <img src="assets/icons/hook.svg" width="22" height="22" align="absmiddle" alt="" /> Hooks (Git · Claude Code · GitHub CI)
 
 ```bash
 # 1. Fail-closed Git pre-commit hook (audits staged diff + verifies staged manifest blobs!)
-#    Fails closed (EXIT 1) if CLI is missing unless DIFFSEAL_ALLOW_MISSING=1
+#    Dynamically reads .diffseal.json at commit time; fails closed (EXIT 1) if CLI is missing
 diffseal hook install --target git --dry-run
 diffseal hook install --target git --backup
 
 # 2. Official Claude Code Stop hook (.claude/settings.json)
-#    Audits worktree + staged diff + untracked protected files + manifest
+#    Audits worktree + staged diff + untracked protected files + worktree & staged manifest
 #    Blocks Stop via exit code 2 + stderr (or --json-decision) and honors stop_hook_active
 diffseal hook print --target claude
 
@@ -173,7 +196,11 @@ diffseal doctor
 
 ---
 
-## Reproducible benchmark & memory complexity
+## <img src="assets/icons/gauge.svg" width="22" height="22" align="absmiddle" alt="" /> Reproducible benchmark & memory complexity
+
+<div align="center">
+  <img src="assets/benchmark-chart.svg" alt="diffseal v1.4.0 20,000-row Peak Python Heap & Core Runtime Benchmark" width="100%" />
+</div>
 
 Measured on Apple Silicon macOS (Python 3.15, 20,000-row JSONL & 1.36 MB top-level JSON array `[...]`, 3 columns, `--min-len-ratio 0.85`, zero external dependencies; core runtime measured without `tracemalloc`, peak heap measured via `tracemalloc`):
 
@@ -188,7 +215,8 @@ Measured on Apple Silicon macOS (Python 3.15, 20,000-row JSONL & 1.36 MB top-lev
 | `verify --manifest` (strict keyed) | 20,000 | `865.6 ms` | `1103.3 ms` | `40.1 MiB` | **`O(rows)`** |
 | `data verify --key id` (key-aligned) | 20,000 | `419.2 ms` | `613.6 ms` | `49.8 MiB` | **`O(rows)`** |
 
-Reproduce all 42 tests (including the 20×5 cross-entrypoint differential matrix) and all 8 benchmark rows locally:
+<details>
+<summary><strong>Reproduce all 42 tests (20×5 differential matrix) &amp; all 8 benchmark rows locally</strong></summary>
 
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -223,9 +251,11 @@ with tempfile.TemporaryDirectory() as td:
 EOF
 ```
 
+</details>
+
 ---
 
-## Boundaries
+## <img src="assets/icons/compass.svg" width="22" height="22" align="absmiddle" alt="" /> Boundaries
 
 - **Unkeyed streaming histogram quantization margin (~1.7%)**: unkeyed `seal` / `verify --manifest` uses exact 1-char bins (1–50) + ~1.02× geometric bins (`O(columns)` memory) with **zero false positives** for any edit satisfying `out_len / raw_len >= min_len_ratio`. It guarantees catching masked truncations below `min_len_ratio / 1.02` (e.g., `< 83.3%` at `min_len_ratio=0.85`) and any drop below `min_len`; for exact per-row boundary enforcement between `83.3%` and `85%` when masked by pre-existing shorter rows, use `--key <col>`.
 - **Unkeyed row deletion without any anchor column**: if you use `--allow-row-delta > 0` with NEITHER `--key` NOR `--immutable`, deleting a row that was already empty while emptying a surviving row leaves the column's empty count unchanged. Providing either `--key <col>` or `--immutable <col>` closes this gap completely.
@@ -233,6 +263,8 @@ EOF
 - **Structural & cryptographic, not semantic**: `diffseal` guarantees fields weren't silently emptied, truncated, type-coerced, or swapped, but does not judge subjective prose quality or subtle logic bugs inside allowed code edits.
 - **Local workspace vs external trust anchor**: an agent with unrestricted shell write permissions in the same workspace could modify local hooks or unsigned manifests; use `DIFFSEAL_MANIFEST` pointing to a read-only external path and `DIFFSEAL_SIGNING_KEY` + external CI (`diffseal hook print --target github-ci`) to make tampering cryptographically unforgeable. See [SECURITY.md](SECURITY.md).
 
-## License
+---
 
-[MIT](LICENSE)
+<div align="center">
+  <sub>Released under the <a href="LICENSE">MIT License</a> · Built with Python 3.9+ stdlib · Zero telemetry · Offline first</sub>
+</div>

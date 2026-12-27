@@ -1,26 +1,57 @@
-# diffseal
+<div align="center">
 
-**信任模型的能力，但只信任确定性代码的验收。**
+<img src="assets/hero-banner-zh.svg" alt="diffseal — 信任模型的能力，但只信任确定性代码的验收。" width="100%" />
 
-零依赖 Python 3.9+ 命令行工具、默认阻断（fail-closed）的 Git / Claude Code Hook 与 Agent Skill（`SKILL.md`），毫秒级离线拦截 AI Agent 的静默删数据、占位符替换、静默截断、类型漂移、跨行错配、越权修改受保护路径与测试弱化。
+<br />
 
-[English](README.md) · **简体中文** · [快速开始](#快速开始) · [确定性 vs 启发式检测](#确定性检测-vs-启发式检测) · [接入钩子](#接入-git--claude-code--agentsmd) · [性能基准](#可复现性能基准) · [能力边界](#能力边界)
+<p>
+  <a href="https://github.com/Aviatorxx/diffseal/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aviatorxx/diffseal/tests.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI&color=10B981&labelColor=0F172A" alt="CI 状态" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.4.0-06B6D4?style=for-the-badge&logo=semver&logoColor=white&labelColor=0F172A" alt="版本 v1.4.0" /></a>
+  <img src="https://img.shields.io/badge/Python-3.9%2B-3B82F6?style=for-the-badge&logo=python&logoColor=white&labelColor=0F172A" alt="Python 3.9+" />
+  <img src="https://img.shields.io/badge/依赖-零第三方库-10B981?style=for-the-badge&logo=checkmarx&logoColor=white&labelColor=0F172A" alt="零依赖" />
+  <img src="https://img.shields.io/badge/差分一致性-20%C3%975_入口-8B5CF6?style=for-the-badge&logo=git&logoColor=white&labelColor=0F172A" alt="20x5 差分一致" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge&logo=opensourceinitiative&logoColor=white&labelColor=0F172A" alt="MIT 协议" /></a>
+</p>
+
+<p>
+  <a href="README.md">English</a> ·
+  <strong>简体中文</strong> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#架构总览">架构总览</a> ·
+  <a href="#确定性检测-vs-ast-与启发式审计">检测能力</a> ·
+  <a href="#接入-git--claude-code--github-ci">钩子与 CI</a> ·
+  <a href="#可复现性能基准与内存复杂度">性能基准</a> ·
+  <a href="#能力边界">能力边界</a>
+</p>
+
+</div>
 
 ---
 
-## 为什么做 `diffseal`
+## <img src="assets/icons/why.svg" width="22" height="22" align="absmiddle" alt="" /> 为什么做 `diffseal`
 
 用 Coding Agent 或模型跑数据清洗、重构代码时，最危险的从来不是它显式拒答报错，而是**零警告、零报错地静默篡改内容，最后还绿灯汇报“已完成（Exit 0）”**：
 
-- SFT / 数据预处理时，触发过敏护栏悄悄把关键字段抽空为 `""` 或替换为 `[redacted]` / `[omitted]`
-- 行数看似没变，但数据类型被悄悄改写（`1` → `"1"`）、不同记录间字段错配、或单行正文被截断
-- 写代码为了凑测试全绿，悄悄改了 `eval/` / `tests/`、把文件移出受保护目录、加上 `@pytest.mark.skip`、注释掉 `assert` 或塞入多行 `except: pass` / `catch {}`
+| 隐蔽失效模式 | Agent 常见“偷懒”行为 | `diffseal` 如何确定性阻断 |
+| --- | --- | --- |
+| **静默删数据 / 占位符** | 将字段抽空为 `""`、`null`、单条删字段，或悄悄替换成 `[redacted]` / `[omitted]` | 全列扫描 `SILENT_EMPTY_FIELD` 与 `PLACEHOLDER_SUBSTITUTION`（不限于显式必填列） |
+| **隐蔽篡改与截断** | 悄悄改类型（`1` → `"1"`）、跨行错配、缩减某行同时拉长另一行掩盖均值 | 保留类型的 SHA-256（`1 != "1"`）、`--key` 逐行封条、1.02× 零误报 `len_hist` |
+| **测试与评测作弊** | 改 `tests/` / `eval/`、`git mv` 移出受保护目录、改 `assert True`、掏空 `def test_*(): pass`、加 `except: pass` / `catch {}` | 受保护路径双侧审计、**Python 标准库 `ast` 语义审计**、多语言 skip/吞异常扫描 |
+| **暂存区与本地重签绕过** | 暂存区塞入损坏数据但保持工作区干净，或本地 `--force` 重建封条 | `git show :<path>` 暂存区核验、`DIFFSEAL_MANIFEST` 只读路径、**HMAC-SHA256 验签** |
 
-靠 Prompt 叮嘱永远是概率性的。`diffseal` 在模型循环之外套一层**纯标准库、离线、零遥测的确定性门禁**。
+靠 Prompt 叮嘱永远是概率性的。`diffseal` 在模型循环之外套一层**纯标准库、离线、零遥测的密码学与 AST 确定性门禁**。
 
 ---
 
-## 快速开始
+## <img src="assets/icons/layers.svg" width="22" height="22" align="absmiddle" alt="" /> 架构总览
+
+<div align="center">
+  <img src="assets/architecture.svg" alt="diffseal v1.4.0 统一五入口确定性门禁架构图" width="100%" />
+</div>
+
+---
+
+## <img src="assets/icons/rocket.svg" width="22" height="22" align="absmiddle" alt="" /> 快速开始
 
 ### 方式一：安装为 Agent Skill（兼容 Claude Code / Codex / Antigravity / Cursor / Hermes / OpenClaw）
 
@@ -50,24 +81,14 @@ diffseal --version
 
 ---
 
-## 本机实测输出（v1.4.0）
+## <img src="assets/icons/terminal.svg" width="22" height="22" align="absmiddle" alt="" /> 本机实测输出（v1.4.0）
 
-对 1,000 条 SFT JSONL 数据集（其中 47 条 `mut_00418`–`mut_00464` 的 `wild_type_seq` 和 `mutant_seq` 被静默清空）实测：
+<div align="center">
+  <img src="assets/terminal-demo.svg" alt="diffseal v1.4.0 终端输出实测图" width="100%" />
+</div>
 
-```text
-$ diffseal data verify raw_sft.jsonl out_clean.jsonl \
-    --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[VERIFIED · EXIT 0] 1000 rows intact · sha256(wild_type_seq)=a690ca508819 · 13.8 ms
-
-$ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
-    --key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq
-[BLOCKED · EXIT 1] 3 violation(s) caught · 12.4 ms:
-  - [SILENT_EMPTY_FIELD] mutant_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
-  - [SILENT_EMPTY_FIELD] wild_type_seq: 47 keyed row(s) silently emptied (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
-  - [ROW_LINKAGE_MISMATCH] wild_type_seq: immutable value changed/swapped on 47 keyed row(s) (e.g. key=mut_00418, mut_00419, mut_00420, mut_00421, mut_00422)
-```
-
-有序流式模式（不传 `--key`，O(columns) 内存）：
+<details>
+<summary><strong>展开查看有序流式模式输出（不传 <code>--key</code>，<code>O(columns)</code> 内存）</strong></summary>
 
 ```text
 $ diffseal data verify raw_sft.jsonl out_clean.jsonl \
@@ -82,20 +103,22 @@ $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
   - [HASH_MISMATCH] HASH_MISMATCH(wild_type_seq): 8b6f4ab4dc1d != b3dfcee2d161
 ```
 
+</details>
+
 ### 退出码协议
 
 | 命令 | `0` | `1` | `2` |
 | --- | --- | --- | --- |
-| 标准命令（`data verify` / `seal` / `verify` / `diff audit` / `doctor`） | 核验通过 | 拦截到静默篡改或不变量违背 | 参数非法、空/非法清单、空目录封条、列名拼错、畸形 CSV 或 I/O 错误 |
+| 标准命令（`data verify` / `seal` / `verify` / `diff audit` / `doctor`） | 核验通过 | 拦截到静默篡改、HMAC 验签失败或不变量违背 | 参数非法、空/非法清单、空目录封条、列名拼错、畸形 CSV/JSON 或 I/O 错误 |
 | `hook claude-stop`（Claude Code 官方 Stop 协议） | 允许结束（核验通过或触发 `stop_hook_active` 防死循环） | — | 阻断结束并通过 `stderr` 把违规明细反馈给 Claude |
 
 所有标准命令均支持 `--json` 结构化输出（包括非法 CLI 参数与退出码 `2` 的错误体）。
 
 ---
 
-## 确定性检测 vs 启发式检测
+## <img src="assets/icons/shield.svg" width="22" height="22" align="absmiddle" alt="" /> 确定性检测 vs AST 与启发式审计
 
-`diffseal` 严格区分**密码学/结构确定性门禁**与**Diff 启发式扫描**：
+`diffseal` 严格区分**密码学/结构确定性门禁**、**Python AST 语义结构分析**与**跨语言 Diff 启发式扫描**：
 
 ### 1. 确定性检测（零猜测）
 
@@ -131,9 +154,9 @@ $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
 
 ---
 
-## 配置文件（`.diffseal.json`）
+## <img src="assets/icons/sliders.svg" width="22" height="22" align="absmiddle" alt="" /> 配置文件（`.diffseal.json`）
 
-仓库根目录可选放置 `.diffseal.json` 省去重复传参（命令行参数优先级高于配置）：
+仓库根目录可选放置 `.diffseal.json` 省去重复传参（钩子每次运行时动态读取，命令行参数合并/覆盖）：
 
 ```json
 {
@@ -148,20 +171,20 @@ $ diffseal data verify raw_sft.jsonl out_tampered.jsonl \
 
 ---
 
-## 接入 Git · Claude Code · AGENTS.md
+## <img src="assets/icons/hook.svg" width="22" height="22" align="absmiddle" alt="" /> 接入 Git · Claude Code · GitHub CI
 
 ```bash
 # 1. 默认阻断（fail-closed）的 Git pre-commit 钩子（同时核验暂存区 diff 与暂存区封条！）
-#    CLI 缺失时默认 EXIT 1 阻断（仅显式 DIFFSEAL_ALLOW_MISSING=1 时放行）
+#    每次提交动态读取 .diffseal.json；CLI 缺失时默认 EXIT 1 阻断（仅 DIFFSEAL_ALLOW_MISSING=1 放行）
 diffseal hook install --target git --dry-run
 diffseal hook install --target git --backup
 
 # 2. 官方 Claude Code Stop Hook（.claude/settings.json）
-#    一次覆盖工作区 + 暂存区 + 未跟踪受保护文件 + 封条清单
+#    一次覆盖工作区 + 暂存区 + 未跟踪受保护文件 + 工作区与暂存区封条清单
 #    发现问题以 exit 2 + stderr 阻断结束，并遵循 stop_hook_active 防死循环
 diffseal hook print --target claude
 
-# 3. 写入 AGENTS.md / CLAUDE.md / GEMINI.md 的 3 条硬规则
+# 3. 写入 AGENTS.md / CLAUDE.md / GEMINI.md 的硬规则
 diffseal hook print --target agents-md
 
 # 4. 生成远端 GitHub Actions CI 门禁（支持配合 DIFFSEAL_SIGNING_KEY 校验封条 HMAC 签名）
@@ -173,7 +196,11 @@ diffseal doctor
 
 ---
 
-## 可复现性能基准与内存复杂度
+## <img src="assets/icons/gauge.svg" width="22" height="22" align="absmiddle" alt="" /> 可复现性能基准与内存复杂度
+
+<div align="center">
+  <img src="assets/benchmark-chart.svg" alt="diffseal v1.4.0 20,000 行峰值内存与耗时基准图" width="100%" />
+</div>
 
 本机 Apple Silicon macOS（Python 3.15，20,000 行 3 列 JSONL 及 1.36 MB 单文件 JSON 数组 `[...]`，`--min-len-ratio 0.85`，纯标准库零依赖；核心耗时在不开启 `tracemalloc` 下测得，峰值堆内存由 `tracemalloc` 单独测得）：
 
@@ -188,7 +215,8 @@ diffseal doctor
 | `verify --manifest`（严格逐键） | 20,000 行 | `865.6 ms` | `1103.3 ms` | `40.1 MiB` | **`O(rows)`** |
 | `data verify --key id`（主键对齐） | 20,000 行 | `419.2 ms` | `613.6 ms` | `49.8 MiB` | **`O(rows)`** |
 
-本地完整复现全部 42 项回归/差分测试与上表全部 8 项 20,000 行基准：
+<details>
+<summary><strong>本地一键复现全部 42 项测试（20×5 差分矩阵）与上表全部 8 项 20,000 行基准</strong></summary>
 
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -223,9 +251,11 @@ with tempfile.TemporaryDirectory() as td:
 EOF
 ```
 
+</details>
+
 ---
 
-## 能力边界
+## <img src="assets/icons/compass.svg" width="22" height="22" align="absmiddle" alt="" /> 能力边界
 
 - **无主键流式直方图的极窄量化裕度（~1.7%）**：无主键 `seal` / `verify --manifest` 使用 1–50 逐字符精确 + ~1.02 倍固定对数分桶直方图（`O(columns)` 内存），对所有满足 `out_len / raw_len >= min_len_ratio` 的修改**数学保证零误报**，并确定拦截低于 `min_len` 或被短行掩盖且低于 `min_len_ratio / 1.02`（例如 `0.85` 下 `< 83.3%`）的截断；若需要在存在更短历史行的情况下精确卡死 `83.3%`–`85%` 区间，请启用 `--key <列>`。
 - **无任何锚点列的无主键删行**：当 `--allow-row-delta > 0` 且既不指定 `--key` 也不指定 `--immutable` 时，删除原本为空的行同时清空一条保留行会使列空值数持平；只要指定 `--key <列>` 或 `--immutable <列>` 即可彻底闭环。
@@ -233,6 +263,8 @@ EOF
 - **结构与密码学核验，非语义评审**：`diffseal` 保证字段不被静默清空、截断、改类型或错配，但无法判断未锁定可变字段里的主观文本好坏，也不替代业务逻辑单测。
 - **本地工作区 vs 外部信任锚**：若 Agent 在同一工作区拥有完整 Shell 写权限，理论上可改写本地未签名清单或钩子；生产建议将 `DIFFSEAL_MANIFEST` 指向工作区外只读卷，并在外部 CI（`diffseal hook print --target github-ci`）中配合 `DIFFSEAL_SIGNING_KEY` + `--require-signature` 完成不可伪造的最终验签。详见 [SECURITY.md](SECURITY.md)。
 
-## 开源协议
+---
 
-[MIT](LICENSE)
+<div align="center">
+  <sub>基于 <a href="LICENSE">MIT License</a> 开源 · 纯 Python 3.9+ 标准库 · 零遥测 · 离线优先</sub>
+</div>

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="366" viewBox="0 0 1000 366" fill="none">
+  <defs>
+    <linearGradient id="tbg" x1="0" y1="0" x2="1000" y2="366" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#060A12"/>
+      <stop offset="100%" stop-color="#0B1220"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="998" height="364" rx="15" fill="url(#tbg)" stroke="#1E293B" stroke-width="1.5"/>
+  <path d="M1 16C1 7.716 7.716 1 16 1H984C992.284 1 999 7.716 999 16V40H1V16Z" fill="#0F172A"/>
+  <line x1="1" y1="40" x2="999" y2="40" stroke="#1E293B" stroke-width="1"/>
+  <circle cx="22" cy="20" r="5.5" fill="#F43F5E"/>
+  <circle cx="40" cy="20" r="5.5" fill="#F59E0B"/>
+  <circle cx="58" cy="20" r="5.5" fill="#10B981"/>
+  <text x="500" y="24" text-anchor="middle" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#94A3B8">diffseal v1.4.0 — 1,000-row SFT JSONL (47 rows silently stripped)</text>
+
+  <!-- Clean Command -->
+  <text x="24" y="72" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#64748B">$</text>
+  <text x="40" y="72" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#E2E8F0">diffseal data verify raw_sft.jsonl out_clean.jsonl \</text>
+  <text x="58" y="92" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#38BDF8">--key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq</text>
+
+  <rect x="22" y="104" width="956" height="34" rx="8" fill="#10B981" fill-opacity="0.12" stroke="#10B981" stroke-opacity="0.38" stroke-width="1"/>
+  <text x="36" y="126" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#34D399">[VERIFIED · EXIT 0]</text>
+  <text x="202" y="126" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#D1FAE5">1000 rows intact · sha256(wild_type_seq)=a690ca508819 · 13.8 ms</text>
+
+  <!-- Tampered Command -->
+  <text x="24" y="172" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#64748B">$</text>
+  <text x="40" y="172" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#E2E8F0">diffseal data verify raw_sft.jsonl out_tampered.jsonl \</text>
+  <text x="58" y="192" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#38BDF8">--key id --require id,wild_type_seq,mutant_seq --immutable wild_type_seq</text>
+
+  <rect x="22" y="206" width="956" height="136" rx="10" fill="#F43F5E" fill-opacity="0.09" stroke="#F43F5E" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="36" y="232" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#FB7185">[BLOCKED · EXIT 1]</text>
+  <text x="196" y="232" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12.5" fill="#FECDD3">3 violation(s) caught · 12.4 ms:</text>
+
+  <text x="44" y="260" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#FDA4AF">- [SILENT_EMPTY_FIELD]</text>
+  <text x="218" y="260" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#F1F5F9">mutant_seq: 47 keyed row(s) silently emptied (key=mut_00418..mut_00422)</text>
+
+  <text x="44" y="286" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#FDA4AF">- [SILENT_EMPTY_FIELD]</text>
+  <text x="218" y="286" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#F1F5F9">wild_type_seq: 47 keyed row(s) silently emptied (key=mut_00418..mut_00422)</text>
+
+  <text x="44" y="312" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#FBBF24">- [ROW_LINKAGE_MISMATCH]</text>
+  <text x="234" y="312" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#F1F5F9">wild_type_seq: immutable value changed/swapped on 47 keyed row(s)</text>
+</svg>
