@@ -2,6 +2,16 @@
 
 All notable changes to `diffseal` are documented in this file.
 
+## [1.4.0] - 2026-12-27
+
+### Added & Hardened (Closing All Optimizable Capability Boundaries)
+- **Zero-dependency streaming JSON array parser**: top-level `.json` array files (`[...]`) now stream in `O(columns)` memory via stdlib `json.JSONDecoder().raw_decode()` (525.6 KiB peak Python heap on a 20,000-row / 1.36 MB JSON array), bringing all 4 formats (JSONL, JSON, CSV, TSV) to true constant-memory streaming.
+- **High-resolution ~1.02× bounded length histogram (`schema_version: 4`)**: exact 1-char buckets for 1–50 plus ~1.02× geometric buckets shrink the unkeyed streaming quantization margin by ~6× (catching masked `100 → 80` @ `0.85` in `O(columns)` memory while maintaining 0% false positives on legal edits; backwards-compatible with `schema_version` 1/2/3).
+- **Python stdlib `ast` semantic test-weakening audit**: automatically compares `HEAD`/`--base` vs working-tree/staged `.py` test files to catch tautological assertions (`ASSERTION_TAUTOLOGY`: `assert True`, `assert x == x`, `self.assertEqual(x, x)`), gutted test bodies (`TEST_BODY_EMPTIED`: `def test_x(): pass`), broad `except Exception: return` handlers, and real assertion drops regardless of line formatting.
+- **Per-row non-empty column mask binding (`row_non_empty_masks`)**: unkeyed `--allow-row-delta > 0` + `--immutable` (both ordered and `--ignore-order`) now binds each immutable row tuple to its non-empty column bitmask across `data verify` and `verify --manifest`, catching deleting an already-empty row while emptying a surviving row.
+- **Tamper-resistant HMAC manifest signing, external manifest path & CI template**: added `DIFFSEAL_MANIFEST` env override, optional stdlib HMAC-SHA256 signing via `DIFFSEAL_SIGNING_KEY` / `DIFFSEAL_SIGNING_KEY_FILE` + `verify --require-signature` (`MANIFEST_SIGNATURE_INVALID` blocks local agent re-sealing without the secret), and `diffseal hook print --target github-ci`.
+- **Expanded test & differential suite (42 tests)**: expanded the 5-entrypoint differential matrix to 20 scenarios (100 verdicts) plus dedicated boundary tests for 1.02× histograms, JSON array streaming & scaling, Python AST audit, non-empty mask binding, and HMAC signing.
+
 ## [1.3.0] - 2026-12-27
 
 ### Fixed (P0 Reliability & Cross-Entrypoint Parity)

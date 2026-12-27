@@ -26,7 +26,7 @@ If installed via `pip` / `uv`, `diffseal` is also available directly on `PATH`. 
 
 ### 1. Direct before/after dataset check (no manifest needed)
 
-Use after any batch transform on JSONL, JSON arrays, CSV, or TSV (supports nested dot-paths such as `messages.1.content`, preserves JSON types `1 != "1"`, enforces `--min-len-ratio` on all non-empty lengths `>= 1` char, and streams ordered `allow_row_delta == 0` JSONL/CSV/TSV checks in `O(columns)` RAM; `--key`, `--ignore-order`, filtered `--immutable`, and JSON arrays use `O(rows)` RAM):
+Use after any batch transform on JSONL, JSON arrays, CSV, or TSV (supports nested dot-paths such as `messages.1.content`, preserves JSON types `1 != "1"`, enforces `--min-len-ratio` on all non-empty lengths `>= 1` char, and streams ordered `allow_row_delta == 0` checks in `O(columns)` RAM across **all 4 formats including JSON arrays**; `--key`, `--ignore-order`, and filtered `--immutable` use `O(rows)` RAM):
 
 ```bash
 python3 "$CLI" data verify raw.jsonl out.jsonl \
@@ -38,9 +38,9 @@ python3 "$CLI" data verify raw.jsonl out.jsonl \
 ```
 
 Useful flags:
-- `--key <col>` aligns rows by primary key across BOTH `data verify` and `seal`/`verify` (`schema_version: 3`, detecting duplicate/dropped/added keys, single-row field deletion, cross-row swaps, and exact per-row truncation even under `--allow-row-delta` filtering or shuffling).
+- `--key <col>` aligns rows by primary key across BOTH `data verify` and `seal`/`verify` (`schema_version: 4`, detecting duplicate/dropped/added keys, single-row field deletion, cross-row swaps, and exact per-row truncation even under `--allow-row-delta` filtering or shuffling).
 - `--ignore-order` compares immutable columns as multisets **plus a joint per-row tuple SHA-256** across all `--immutable` columns.
-- `--allow-row-delta N` allows up to `N` legitimate row deletions while keeping all retained rows' immutable fields verified across both `data verify` and `verify --manifest` (via `keyed_rows` or `immutable_row_hashes`) and preserving exact per-row length checks when row counts are unchanged.
+- `--allow-row-delta N` allows up to `N` legitimate row deletions while keeping all retained rows' immutable fields and non-empty column masks verified across both `data verify` and `verify --manifest` (via `keyed_rows` or mask-bound `immutable_row_hashes`) and preserving exact per-row length checks when row counts are unchanged.
 
 ### 2. Seal before work, verify after work (working tree or Git index)
 
@@ -68,15 +68,18 @@ python3 "$CLI" verify --staged --git-diff --json
 python3 "$CLI" diff audit --protect "tests/,eval/,data/raw/,.github/workflows/" --json
 ```
 
-Checks BOTH source and destination paths (catching deletions, CJK paths, renames out of protected dirs, and untracked files in protected dirs) plus heuristic test-weakening signals (net new skip markers ignoring comment lines, net assertion reduction, commented-out assertions, and single/multiline `except: pass` or `catch {}`).
+Checks BOTH source and destination paths (catching deletions, CJK paths, renames out of protected dirs, and untracked files in protected dirs), runs Python stdlib `ast` semantic test auditing on `.py` test files (`assert True`, `assert x == x`, gutted `def test_*(): pass`, broad `except Exception: return`), plus cross-language heuristic test-weakening signals.
 
-### 4. Wire up persistent hooks
+### 4. Wire up persistent hooks & external CI
 
 ```bash
-python3 "$CLI" hook print --target claude     # Official Claude Code Stop hook (dynamically reads .diffseal.json + manifest protected_globs; checks worktree + staged diff + staged & worktree manifest)
+python3 "$CLI" hook print --target claude     # Official Claude Code Stop hook (dynamically reads .diffseal.json + manifest protected_globs)
 python3 "$CLI" hook print --target agents-md  # AGENTS.md / CLAUDE.md rules
+python3 "$CLI" hook print --target github-ci  # External GitHub Actions CI gate (with optional DIFFSEAL_SIGNING_KEY HMAC verification)
 python3 "$CLI" hook install --target git --dry-run  # Dynamically reads .diffseal.json at commit time unless --protect/--manifest is explicitly pinned
 ```
+
+Optional tamper-resistance: set `DIFFSEAL_MANIFEST` to store the seal outside the writable workspace and `DIFFSEAL_SIGNING_KEY` (or `DIFFSEAL_SIGNING_KEY_FILE`) to HMAC-sign manifests (`verify --require-signature`).
 
 ## Boundaries
 

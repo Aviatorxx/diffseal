@@ -16,11 +16,13 @@ protocol (exit code 2 + stderr blocks Stop; exit code 0 allows Stop).
 from __future__ import annotations
 
 import argparse
+import ast
 import bisect
 import csv
 import datetime as dt
 import fnmatch
 import hashlib
+import hmac
 import io
 import itertools
 import json
@@ -36,7 +38,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 DEFAULT_MANIFEST = ".diffseal/manifest.json"
 DEFAULT_CONFIG = ".diffseal.json"
@@ -49,10 +51,11 @@ _CSV_MISSING_VAL = "__DIFFSEAL_CSV_MISSING__"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _HEX24_RE = re.compile(r"^[0-9a-f]{24}$")
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
 
 
-def _build_len_hist_bounds() -> Tuple[int, ...]:
-    """Exact 1-char buckets for 1..16, then ~1.12x geometric buckets up to 10_000_000 (fixed O(1) size)."""
+def _build_len_hist_bounds_v3() -> Tuple[int, ...]:
+    """Legacy schema v3 bucket bounds (1..16 exact, ~1.12x geometric), kept for backwards-compatible verification."""
     bounds = list(range(1, 17))
     cur = 16
     while cur < 10_000_000:
@@ -62,6 +65,19 @@ def _build_len_hist_bounds() -> Tuple[int, ...]:
     return tuple(bounds)
 
 
+def _build_len_hist_bounds() -> Tuple[int, ...]:
+    """Schema v4 fine-grained bounded buckets: exact 1-char for 1..50, then ~1.02x geometric up to 10_000_000."""
+    bounds = list(range(1, 51))
+    cur = 50
+    while cur < 10_000_000:
+        nxt = max(cur + 1, int(round(cur * 1.02)))
+        bounds.append(nxt)
+        cur = nxt
+    return tuple(bounds)
+
+
+LEN_HIST_BOUNDS_V3: Tuple[int, ...] = _build_len_hist_bounds_v3()
+LEN_HIST_SIZE_V3 = len(LEN_HIST_BOUNDS_V3) + 1
 LEN_HIST_BOUNDS: Tuple[int, ...] = _build_len_hist_bounds()
 LEN_HIST_SIZE = len(LEN_HIST_BOUNDS) + 1  # last bucket is > LEN_HIST_BOUNDS[-1]
 
@@ -261,6 +277,105 @@ def _iter_csv_reader(fh: Any, delim: str, source_name: str, fmt_name: str) -> It
         yield dict(row)
 
 
+def _iter_json_array_stream(fh: Any, source_name: str, chunk_size: int = 32768) -> Iterator[Dict[str, Any]]:
+    """
+    Zero-dependency O(1)-row streaming JSON array parser using stdlib JSONDecoder.raw_decode().
+    Handles arbitrary object sizes (> chunk_size), escaped strings containing ','/']',
+    empty arrays [], and strictly rejects non-object elements, trailing commas, and trailing garbage.
+    """
+    decoder = json.JSONDecoder()
+    buf = ""
+    pos = 0
+    eof = False
+
+    def fill() -> bool:
+        nonlocal buf, pos, eof
+        if eof:
+            return False
+        chunk = fh.read(chunk_size)
+        if not chunk:
+            eof = True
+            return False
+        if pos > 0:
+            buf = buf[pos:]
+            pos = 0
+        buf += chunk
+        return True
+
+    def skip_ws() -> None:
+        nonlocal pos
+        while True:
+            while pos < len(buf) and buf[pos] in " \t\r\n":
+                pos += 1
+            if pos < len(buf) or eof:
+                return
+            fill()
+
+    skip_ws()
+    if pos >= len(buf) or buf[pos] != "[":
+        raise DiffSealError(f"{source_name}: JSON dataset must be a list of objects")
+    pos += 1
+    skip_ws()
+    if pos < len(buf) and buf[pos] == "]":
+        pos += 1
+        skip_ws()
+        if pos < len(buf):
+            raise DiffSealError(f"{source_name}: unexpected trailing data after JSON array")
+        return
+
+    idx = 0
+    while True:
+        skip_ws()
+        if pos >= len(buf):
+            raise DiffSealError(f"{source_name}: unexpected EOF inside JSON array")
+        if buf[pos] != "{":
+            # Ensure we still report non-object array items cleanly even if truncated or malformed
+            while True:
+                try:
+                    obj, next_pos = decoder.raw_decode(buf, pos)
+                    pos = next_pos
+                    break
+                except json.JSONDecodeError as exc:
+                    if fill():
+                        continue
+                    raise DiffSealError(f"Failed to parse json dataset '{source_name}': {exc}") from exc
+            raise DiffSealError(f"{source_name}[{idx}]: JSON dataset must be a list of objects")
+
+        while True:
+            try:
+                obj, next_pos = decoder.raw_decode(buf, pos)
+                pos = next_pos
+                break
+            except json.JSONDecodeError as exc:
+                if fill():
+                    continue
+                raise DiffSealError(f"Failed to parse json dataset '{source_name}': {exc}") from exc
+        if not isinstance(obj, dict):
+            raise DiffSealError(f"{source_name}[{idx}]: JSON dataset must be a list of objects")
+        yield obj
+        idx += 1
+        if pos >= chunk_size:
+            buf = buf[pos:]
+            pos = 0
+        skip_ws()
+        if pos >= len(buf):
+            raise DiffSealError(f"{source_name}: unexpected EOF inside JSON array (missing ']')")
+        ch = buf[pos]
+        if ch == ",":
+            pos += 1
+            skip_ws()
+            if pos < len(buf) and buf[pos] == "]":
+                raise DiffSealError(f"{source_name}: trailing comma in JSON array")
+            continue
+        if ch == "]":
+            pos += 1
+            skip_ws()
+            if pos < len(buf):
+                raise DiffSealError(f"{source_name}: unexpected trailing data after JSON array")
+            return
+        raise DiffSealError(f"{source_name}: expected ',' or ']' in JSON array, got {ch!r}")
+
+
 def iter_records_from_text(text: str, source_name: str, resolved: str) -> Iterator[Dict[str, Any]]:
     try:
         if resolved == "jsonl":
@@ -274,11 +389,7 @@ def iter_records_from_text(text: str, source_name: str, resolved: str) -> Iterat
                 yield obj
             return
         if resolved == "json":
-            obj = json.loads(text)
-            if not isinstance(obj, list) or not all(isinstance(x, dict) for x in obj):
-                raise DiffSealError(f"{source_name}: JSON dataset must be a list of objects")
-            for item in obj:
-                yield item
+            yield from _iter_json_array_stream(io.StringIO(text), source_name)
             return
         if resolved in ("csv", "tsv"):
             yield from _iter_csv_reader(io.StringIO(text), "\t" if resolved == "tsv" else ",", source_name, resolved)
@@ -291,7 +402,7 @@ def iter_records_from_text(text: str, source_name: str, resolved: str) -> Iterat
 
 
 def iter_records(path: Path, fmt: Optional[str] = None) -> Tuple[str, Iterator[Dict[str, Any]]]:
-    """Stream records from JSONL/CSV/TSV (O(1) row RAM); JSON arrays parsed as list."""
+    """Stream records in O(1) row RAM across ALL 4 formats: JSONL, JSON arrays, CSV, and TSV."""
     if not path.is_file():
         raise DiffSealError(f"Dataset file not found: {path}")
     resolved = detect_data_format(path, fmt)
@@ -310,11 +421,8 @@ def iter_records(path: Path, fmt: Optional[str] = None) -> Tuple[str, Iterator[D
                         yield obj
                 return
             if resolved == "json":
-                obj = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(obj, list) or not all(isinstance(x, dict) for x in obj):
-                    raise DiffSealError(f"{path}: JSON dataset must be a list of objects")
-                for item in obj:
-                    yield item
+                with path.open("r", encoding="utf-8") as fh:
+                    yield from _iter_json_array_stream(fh, str(path))
                 return
             if resolved in ("csv", "tsv"):
                 with path.open("r", encoding="utf-8", newline="") as fh:
@@ -448,10 +556,17 @@ def hash_multiset(items: List[bytes]) -> str:
 
 
 def len_bucket(n: int) -> int:
-    """Fixed O(1) fine-grained bucket index in [0, LEN_HIST_SIZE - 1] for positive length n >= 1."""
+    """Fixed O(1) schema v4 fine-grained bucket index in [0, LEN_HIST_SIZE - 1] for positive length n >= 1."""
     if n <= 1:
         return 0
     return bisect.bisect_left(LEN_HIST_BOUNDS, n)
+
+
+def len_bucket_v3(n: int) -> int:
+    """Legacy schema v3 bucket index (1.12x geometric), kept for verifying schema v3 manifests."""
+    if n <= 1:
+        return 0
+    return bisect.bisect_left(LEN_HIST_BOUNDS_V3, n)
 
 
 def len_bucket_v2_upper(b_idx: int) -> Optional[int]:
@@ -480,10 +595,10 @@ def histogram_violates_min_len_ratio(
     min_len_ratio: float,
     extra_non_empty: int,
     *,
-    legacy_v2: bool = False,
+    hist_version: int = 4,
 ) -> bool:
     """
-    Zero-false-positive ratio check on bounded length histograms.
+    Zero-false-positive ratio check on bounded length histograms (supports schema v2/v3/v4).
     If every retained row satisfies o_len >= min_len_ratio * r_len, then any row landing
     in bucket <= b (o_len <= U_b) must have originated from r_len <= floor(U_b / min_len_ratio).
     Therefore cum_act(b) > cum_exp(b_max(U_b / min_len_ratio)) + max(0, act_non_empty - exp_non_empty)
@@ -493,7 +608,7 @@ def histogram_violates_min_len_ratio(
         return False
     extra = max(0, extra_non_empty)
 
-    if legacy_v2:
+    if hist_version == 2:
         if not isinstance(exp_hist, list) or not isinstance(act_hist, list) or len(exp_hist) != 32 or len(act_hist) != 32:
             return False
         exp_cum = [0] * 32
@@ -515,28 +630,117 @@ def histogram_violates_min_len_ratio(
 
     if not isinstance(exp_hist, dict) or not isinstance(act_hist, dict):
         return False
-    exp_counts = [0] * LEN_HIST_SIZE
+    bounds = LEN_HIST_BOUNDS_V3 if hist_version == 3 else LEN_HIST_BOUNDS
+    size = LEN_HIST_SIZE_V3 if hist_version == 3 else LEN_HIST_SIZE
+    bucket_fn = len_bucket_v3 if hist_version == 3 else len_bucket
+
+    exp_counts = [0] * size
     for k, v in exp_hist.items():
         exp_counts[int(k)] = int(v)
-    act_counts = [0] * LEN_HIST_SIZE
+    act_counts = [0] * size
     for k, v in act_hist.items():
         act_counts[int(k)] = int(v)
 
-    exp_cum = [0] * LEN_HIST_SIZE
+    exp_cum = [0] * size
     running = 0
-    for i in range(LEN_HIST_SIZE):
+    for i in range(size):
         running += exp_counts[i]
         exp_cum[i] = running
 
     act_cum = 0
-    for b in range(LEN_HIST_SIZE - 1):
+    for b in range(size - 1):
         act_cum += act_counts[b]
-        ub = LEN_HIST_BOUNDS[b]
+        ub = bounds[b]
         max_orig = math.floor((ub / min_len_ratio) + 1e-12)
-        b_max = len_bucket(max_orig)
+        b_max = bucket_fn(max_orig)
         if act_cum > exp_cum[b_max] + extra:
             return True
     return False
+
+
+def _match_ordered_imm_and_masks(
+    out_pairs: Sequence[Tuple[Any, int]],
+    raw_pairs: Sequence[Tuple[Any, int]],
+) -> Tuple[bool, bool]:
+    """
+    Check if out_pairs is an ordered subsequence of raw_pairs.
+    Returns (imm_ok, masks_ok):
+      - imm_ok: immutable values form an intact ordered subsequence
+      - masks_ok: furthermore, each matched pair satisfies (raw_mask & ~out_mask) == 0
+        (catches deleting an already-empty row while emptying a surviving row!).
+    """
+    # 1. Check immutable subsequence alone
+    it = iter(raw_pairs)
+    imm_ok = all(any(r_h == o_h for r_h, _ in it) for o_h, _ in out_pairs)
+    if not imm_ok:
+        return False, False
+    # 2. Check joint (immutable + non-empty monotonicity) ordered subsequence
+    it2 = iter(raw_pairs)
+    masks_ok = all(
+        any(r_h == o_h and (r_m & ~o_m) == 0 for r_h, r_m in it2)
+        for o_h, o_m in out_pairs
+    )
+    return True, masks_ok
+
+
+def _bipartite_mask_match(out_masks: Sequence[int], raw_masks: Sequence[int]) -> bool:
+    """True iff every out_mask can be matched 1-to-1 to a raw_mask satisfying (r_m & ~o_m) == 0."""
+    if len(out_masks) > len(raw_masks):
+        return False
+    # Fast path for the 99.9% single-item bucket case
+    if len(out_masks) == 1 and len(raw_masks) == 1:
+        return (raw_masks[0] & ~out_masks[0]) == 0
+    match_r = [-1] * len(raw_masks)
+
+    def dfs(u: int, seen: List[bool]) -> bool:
+        om = out_masks[u]
+        for v, rm in enumerate(raw_masks):
+            if not seen[v] and (rm & ~om) == 0:
+                seen[v] = True
+                if match_r[v] == -1 or dfs(match_r[v], seen):
+                    match_r[v] = u
+                    return True
+        return False
+
+    for u in range(len(out_masks)):
+        if not dfs(u, [False] * len(raw_masks)):
+            return False
+    return True
+
+
+def _match_unordered_imm_and_masks(
+    out_pairs: Sequence[Tuple[Any, int]],
+    raw_pairs: Sequence[Tuple[Any, int]],
+) -> Tuple[int, int]:
+    """
+    Unordered multiset subset check binding each immutable tuple to its non-empty column mask.
+    Returns (extra_imm_count, emptied_retained_count).
+    """
+    raw_by_h: Dict[Any, List[int]] = {}
+    for h, m in raw_pairs:
+        raw_by_h.setdefault(h, []).append(m)
+    out_by_h: Dict[Any, List[int]] = {}
+    for h, m in out_pairs:
+        out_by_h.setdefault(h, []).append(m)
+
+    extra_imm = 0
+    emptied_retained = 0
+    for h, o_masks in out_by_h.items():
+        r_masks = raw_by_h.get(h, [])
+        if len(o_masks) > len(r_masks):
+            extra_imm += len(o_masks) - len(r_masks)
+        elif not _bipartite_mask_match(o_masks, r_masks):
+            emptied_retained += 1
+    return extra_imm, emptied_retained
+
+
+def _row_non_empty_mask(row: Dict[str, Any], cols: Sequence[str]) -> int:
+    mask = 0
+    for bit_idx, c in enumerate(cols):
+        ok, v = get_nested(row, c)
+        if ok and not is_empty_value(v):
+            mask |= (1 << bit_idx)
+    return mask
 
 
 class BoundedCollector:
@@ -804,13 +1008,17 @@ def verify_datasets(
 
         imm_raw_hash = {c: hashlib.sha256() for c in imm_list}
         imm_out_hash = {c: hashlib.sha256() for c in imm_list}
-        # Only collected when allow_row_delta > 0 and imm_list is non-empty for ordered subsequence verification
+        # Only collected when allow_row_delta > 0 and imm_list is non-empty for ordered subsequence + non-empty mask verification
         need_subseq = allow_row_delta > 0 and len(imm_list) > 0
         raw_imm_seq: List[bytes] = []
         out_imm_seq: List[bytes] = []
+        raw_present_seq: List[set] = []
+        out_present_seq: List[set] = []
 
         sentinel = object()
         for idx, (r_row, o_row) in enumerate(itertools.zip_longest(raw_iter, out_iter, fillvalue=sentinel)):
+            r_present: Optional[set] = set() if (need_subseq and r_row is not sentinel) else None
+            o_present: Optional[set] = set() if (need_subseq and o_row is not sentinel) else None
             if r_row is not sentinel:
                 raw_n += 1
                 raw_keys_set.update(r_row.keys())
@@ -841,11 +1049,15 @@ def verify_datasets(
 
                 if r_row is not sentinel and r_ok and not is_empty_value(r_val):
                     raw_non_empty[c] += 1
+                    if r_present is not None:
+                        r_present.add(c)
                     rl = len(display_str(r_val))
                     if c not in raw_min_len or rl < raw_min_len[c]:
                         raw_min_len[c] = rl
                 if o_row is not sentinel and o_ok and not is_empty_value(o_val):
                     out_non_empty[c] += 1
+                    if o_present is not None:
+                        o_present.add(c)
                     ol = len(display_str(o_val))
                     if c not in out_min_len or ol < out_min_len[c]:
                         out_min_len[c] = ol
@@ -883,6 +1095,11 @@ def verify_datasets(
                     o_len = len(display_str(o_val))
                     if r_len > 0 and o_len > 0 and (o_len / r_len) < min_len_ratio:
                         pos_trunc.setdefault(c, BoundedCollector()).add(idx)
+
+            if r_present is not None:
+                raw_present_seq.append(r_present)
+            if o_present is not None:
+                out_present_seq.append(o_present)
 
         if raw_n > 0:
             missing_explicit = [c for c in explicit_cols if c not in seen_explicit_in_raw]
@@ -1005,14 +1222,31 @@ def verify_datasets(
                         "message": f"HASH_MISMATCH({c}): {hr[:12]} != {ho[:12]}",
                     })
         elif need_subseq:
-            # P0-2 unified filtering + immutable semantics without --key: retained rows must be an exact ordered subsequence!
+            # Unified filtering + immutable + non-empty mask monotonicity without --key!
             for c in imm_list:
                 hashes[c] = {"raw": imm_raw_hash[c].hexdigest()[:12], "out": imm_out_hash[c].hexdigest()[:12]}
-            if out_n > raw_n or not _is_ordered_subsequence(out_imm_seq, raw_imm_seq):
+            mask_cols = list(dict.fromkeys([*sorted(raw_keys_set), *explicit_cols]))
+            col_bits = {c: (1 << i) for i, c in enumerate(mask_cols)}
+            raw_pairs = [
+                (h, sum(col_bits[c] for c in pset if c in col_bits))
+                for h, pset in zip(raw_imm_seq, raw_present_seq)
+            ]
+            out_pairs = [
+                (h, sum(col_bits[c] for c in pset if c in col_bits))
+                for h, pset in zip(out_imm_seq, out_present_seq)
+            ]
+            imm_ok, masks_ok = (False, False) if out_n > raw_n else _match_ordered_imm_and_masks(out_pairs, raw_pairs)
+            if not imm_ok:
                 violations.append({
                     "code": "HASH_MISMATCH",
                     "columns": imm_list,
                     "message": f"Immutable columns ({', '.join(imm_list)}) do not match an intact ordered subsequence of raw rows",
+                })
+            elif not masks_ok:
+                violations.append({
+                    "code": "SILENT_EMPTY_FIELD",
+                    "columns": mask_cols,
+                    "message": "One or more retained rows had a previously non-empty field silently emptied (masked by deleting an already-empty row)",
                 })
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1235,16 +1469,23 @@ def verify_datasets(
                         "message": f"Cross-row linkage mismatch across ({', '.join(imm_list)}): {jr[:12]} != {jo[:12]}",
                     })
         elif imm_list:
-            # P0-2 unified filtering + immutable multiset subset check!
-            raw_tuples = Counter(tuple_bytes(r, imm_list) for r in raw_rows)
-            out_tuples = Counter(tuple_bytes(r, imm_list) for r in out_rows)
-            extra_in_out = sum(cnt - raw_tuples[t] for t, cnt in out_tuples.items() if cnt > raw_tuples[t])
+            # Unified filtering + immutable + non-empty mask multiset subset check!
+            raw_pairs = [(tuple_bytes(r, imm_list), _row_non_empty_mask(r, all_inspected)) for r in raw_rows]
+            out_pairs = [(tuple_bytes(r, imm_list), _row_non_empty_mask(r, all_inspected)) for r in out_rows]
+            extra_in_out, emptied_retained = _match_unordered_imm_and_masks(out_pairs, raw_pairs)
             if extra_in_out > 0:
                 violations.append({
                     "code": "HASH_MISMATCH",
                     "columns": imm_list,
                     "count": extra_in_out,
                     "message": f"Immutable tuple(s) ({', '.join(imm_list)}) modified or added on {extra_in_out} row(s)",
+                })
+            if emptied_retained > 0:
+                violations.append({
+                    "code": "SILENT_EMPTY_FIELD",
+                    "columns": all_inspected,
+                    "count": emptied_retained,
+                    "message": f"Retained row(s) matching immutable tuple(s) had a previously non-empty field silently emptied ({emptied_retained} group(s))",
                 })
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1297,18 +1538,18 @@ def compute_dataset_seal(
     allow_row_delta: int = 0,
     known_cols: Sequence[str] = (),
     legacy_v1_hashing: bool = False,
-    legacy_v2_hist: bool = False,
+    hist_version: int = 4,
     legacy_v110_keyed: bool = False,
 ) -> Dict[str, Any]:
     """
     Compute dataset seal statistics.
     - Without --key / --ignore-order / (allow_row_delta>0 & immutable): streams in O(columns) memory
-      using a fixed fine-grained bounded length histogram.
+      using a fixed fine-grained bounded length histogram (schema v4: 1..50 exact + ~1.02x geometric).
     - With --key: records compact per-key row seals (`keyed_rows`) finalized against the complete
-      column universe (`keys_set | known_cols | explicit_cols`) so missing-field deletions on single
-      rows are always caught identically across `data verify`, `manifest verify`, and hooks (P0-1).
+      column universe (`keys_set | known_cols | explicit_cols`).
     - Without --key when allow_row_delta > 0 and immutable is set: records compact 24-hex per-row
-      immutable tuple hashes (`immutable_row_hashes`) for exact subsequence/subset verification (P1-3).
+      immutable tuple hashes (`immutable_row_hashes`) bound with per-row non-empty column bitmasks
+      (`row_non_empty_masks`) to catch deleting an empty row while emptying a surviving row.
     """
     row_count = 0
     keys_set: set = set()
@@ -1319,13 +1560,14 @@ def compute_dataset_seal(
     col_non_empty: Counter = Counter()
     col_total_chars: Counter = Counter()
     col_min_len: Dict[str, int] = {}
-    col_len_hist_v3: Dict[str, Counter] = {}
+    col_len_hist_sparse: Dict[str, Counter] = {}
     col_len_hist_v2: Dict[str, List[int]] = {}
     col_ph_counts: Dict[str, Counter] = {}
     col_ord_hash: Dict[str, "hashlib._Hash"] = {}
     col_unord_items: Dict[str, List[bytes]] = {}
     joint_items: List[bytes] = []
     imm_row_hashes: List[str] = []
+    row_present_for_masks: List[set] = []
     v110_key_items: List[bytes] = []
 
     keyed_rows: Dict[str, Dict[str, Any]] = {}
@@ -1367,20 +1609,25 @@ def compute_dataset_seal(
             if imm_list:
                 joint_items.append(tuple_bytes(row, [key_col, *imm_list]))
 
+        cur_present: Optional[set] = set() if need_row_imm_hashes else None
         for c in row_cols:
             ok, val = get_nested(row, c)
             if ok and not is_empty_value(val):
                 col_non_empty[c] += 1
+                if cur_present is not None:
+                    cur_present.add(c)
                 ln = len(display_str(val))
                 col_total_chars[c] += ln
                 if c not in col_min_len or ln < col_min_len[c]:
                     col_min_len[c] = ln
                 if need_hist:
-                    if legacy_v2_hist:
+                    if hist_version == 2:
                         hist = col_len_hist_v2.setdefault(c, [0] * 32)
                         hist[len_bucket_v2(ln)] += 1
+                    elif hist_version == 3:
+                        col_len_hist_sparse.setdefault(c, Counter())[str(len_bucket_v3(ln))] += 1
                     else:
-                        col_len_hist_v3.setdefault(c, Counter())[str(len_bucket(ln))] += 1
+                        col_len_hist_sparse.setdefault(c, Counter())[str(len_bucket(ln))] += 1
             if ok:
                 tok = is_placeholder_value(val)
                 if tok is not None:
@@ -1398,6 +1645,7 @@ def compute_dataset_seal(
             joint_items.append(tuple_bytes(row, imm_list))
         if need_row_imm_hashes:
             imm_row_hashes.append(sha256_bytes(tuple_bytes(row, imm_list))[:24])
+            row_present_for_masks.append(cur_present if cur_present is not None else set())
 
     if key_dups.count > 0:
         raise DiffSealError(f"{source_name}: duplicate primary key '{key_col}' values (e.g. {', '.join(key_dups.samples)})")
@@ -1419,10 +1667,10 @@ def compute_dataset_seal(
             "placeholder_counts": dict(col_ph_counts.get(c, {})),
         }
         if need_hist:
-            if legacy_v2_hist and c in col_len_hist_v2:
+            if hist_version == 2 and c in col_len_hist_v2:
                 entry["len_hist"] = col_len_hist_v2[c]
-            elif not legacy_v2_hist and c in col_len_hist_v3:
-                entry["len_hist"] = {k: col_len_hist_v3[c][k] for k in sorted(col_len_hist_v3[c], key=int)}
+            elif hist_version >= 3 and c in col_len_hist_sparse:
+                entry["len_hist"] = {k: col_len_hist_sparse[c][k] for k in sorted(col_len_hist_sparse[c], key=int)}
         if c in imm_list:
             entry["sha256_ordered"] = col_ord_hash[c].hexdigest() if c in col_ord_hash else sha256_bytes(b"")
             if need_unord:
@@ -1445,10 +1693,52 @@ def compute_dataset_seal(
     if len(imm_list) >= 2 and ignore_order and not key_col and not legacy_v1_hashing:
         result["joint_sha256_unordered"] = hash_multiset(joint_items)
     if need_row_imm_hashes:
+        # Use stable bit positions anchored on known_cols (verify) or keys_set (seal) so added output columns never shift bits!
+        base_mask_keys = list(known_cols) if known_cols else sorted(keys_set)
+        mask_cols = list(dict.fromkeys([*base_mask_keys, *explicit_cols]))
+        col_bits = {c: (1 << i) for i, c in enumerate(mask_cols)}
+        masks_hex = [f"{sum(col_bits[c] for c in pset if c in col_bits):x}" for pset in row_present_for_masks]
         if ignore_order:
-            imm_row_hashes.sort()
-        result["immutable_row_hashes"] = imm_row_hashes
+            paired = sorted(zip(imm_row_hashes, masks_hex))
+            result["immutable_row_hashes"] = [h for h, _ in paired]
+            result["row_non_empty_masks"] = [m for _, m in paired]
+        else:
+            result["immutable_row_hashes"] = imm_row_hashes
+            result["row_non_empty_masks"] = masks_hex
     return result
+
+
+def load_signing_key() -> Optional[bytes]:
+    """Load optional HMAC-SHA256 signing key from DIFFSEAL_SIGNING_KEY or DIFFSEAL_SIGNING_KEY_FILE."""
+    env_key = os.environ.get("DIFFSEAL_SIGNING_KEY")
+    if env_key is not None and env_key != "":
+        return env_key.encode("utf-8")
+    key_file = os.environ.get("DIFFSEAL_SIGNING_KEY_FILE", "").strip()
+    if key_file:
+        kp = Path(key_file)
+        if not kp.is_file():
+            raise DiffSealError(f"DIFFSEAL_SIGNING_KEY_FILE not found: {kp}")
+        raw = kp.read_bytes().rstrip(b"\r\n")
+        if not raw:
+            raise DiffSealError(f"DIFFSEAL_SIGNING_KEY_FILE is empty: {kp}")
+        return raw
+    return None
+
+
+def compute_manifest_hmac(manifest: Dict[str, Any], key: bytes) -> str:
+    payload = {k: v for k, v in manifest.items() if k != "signature"}
+    canon = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hmac.new(key, canon, hashlib.sha256).hexdigest()
+
+
+def resolve_manifest_path(cli_manifest: Optional[str], cfg: Dict[str, Any]) -> Path:
+    """Resolve manifest path with priority: CLI --manifest > DIFFSEAL_MANIFEST env > .diffseal.json > default."""
+    if cli_manifest:
+        return Path(cli_manifest)
+    env_m = os.environ.get("DIFFSEAL_MANIFEST", "").strip()
+    if env_m:
+        return Path(env_m)
+    return Path(cfg.get("manifest", DEFAULT_MANIFEST))
 
 
 def build_manifest(
@@ -1461,6 +1751,7 @@ def build_manifest(
     ignore_order: bool = False,
     min_len_ratio: float = 0.0,
     allow_row_delta: int = 0,
+    signing_key: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     min_len_ratio, allow_row_delta = validate_numeric_args(min_len_ratio, allow_row_delta)
     datasets: Dict[str, Any] = {}
@@ -1497,16 +1788,22 @@ def build_manifest(
     if len(datasets) == 0 and len(protected_files) == 0:
         raise DiffSealError("Nothing to seal: provided path(s) contain 0 datasets and 0 files.")
 
-    return {
-        "schema_version": 3,
+    manifest: Dict[str, Any] = {
+        "schema_version": 4,
         "tool": "diffseal",
         "tool_version": __version__,
-        "hash_encoding": "typed-v3",
+        "hash_encoding": "typed-v4",
         "created_at": utc_now_iso(),
         "datasets": datasets,
         "protected_globs": list(protect_paths),
         "protected_files": protected_files,
     }
+    if signing_key is not None:
+        manifest["signature"] = {
+            "alg": "hmac-sha256",
+            "hmac": compute_manifest_hmac(manifest, signing_key),
+        }
+    return manifest
 
 
 def _is_sha256_hex(val: Any) -> bool:
@@ -1521,22 +1818,26 @@ def _is_hex24(val: Any) -> bool:
     return isinstance(val, str) and bool(_HEX24_RE.match(val))
 
 
+def _is_hex_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX_RE.match(val))
+
+
 def _is_nonneg_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
     """
-    Deep structural validation of schema v1 / v2 / v3 manifests (P0-5 & P1-4).
-    Prevents missing `lens`, `imm`, `empty`, `ph`, `len_hist`, or `immutable_row_hashes`
-    from silently disabling checks or throwing raw KeyError/TypeError.
+    Deep structural validation of schema v1 / v2 / v3 / v4 manifests.
+    Prevents missing `lens`, `imm`, `empty`, `ph`, `len_hist`, `immutable_row_hashes`,
+    `row_non_empty_masks`, or malformed `signature` from silently disabling checks or crashing.
     """
     if not isinstance(manifest, dict):
         raise DiffSealError(f"Manifest '{manifest_path}' must be a JSON object")
     if manifest.get("tool") != "diffseal":
         raise DiffSealError(f"Manifest '{manifest_path}' missing valid 'tool': 'diffseal'")
     sv = manifest.get("schema_version")
-    if sv not in (1, 2, 3):
+    if sv not in (1, 2, 3, 4):
         raise DiffSealError(f"Manifest '{manifest_path}' has unsupported schema_version: {sv!r}")
     datasets = manifest.get("datasets")
     protected = manifest.get("protected_files")
@@ -1548,6 +1849,10 @@ def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
         pg = manifest["protected_globs"]
         if not isinstance(pg, list) or not all(isinstance(x, str) for x in pg):
             raise DiffSealError(f"Manifest '{manifest_path}': 'protected_globs' must be a list of strings")
+    if "signature" in manifest:
+        sig = manifest["signature"]
+        if not isinstance(sig, dict) or sig.get("alg") != "hmac-sha256" or not _is_sha256_hex(sig.get("hmac")):
+            raise DiffSealError(f"Manifest '{manifest_path}': malformed 'signature' object")
 
     for f_str, f_hash in protected.items():
         if not isinstance(f_str, str) or not _is_sha256_hex(f_hash):
@@ -1648,7 +1953,8 @@ def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
                     raise DiffSealError(
                         f"Manifest '{manifest_path}': dataset '{d_str}' missing valid 'joint_sha256_unordered'"
                     )
-            if sv == 3 and min_ratio > 0.0:
+            if sv >= 3 and min_ratio > 0.0:
+                max_bucket_size = LEN_HIST_SIZE_V3 if sv == 3 else LEN_HIST_SIZE
                 for c, cspec in cols.items():
                     ne = cspec["non_empty"]
                     if ne > 0:
@@ -1659,7 +1965,7 @@ def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
                             )
                         total_b = 0
                         for bk, bv in lh.items():
-                            if not isinstance(bk, str) or not bk.isdigit() or int(bk) >= LEN_HIST_SIZE:
+                            if not isinstance(bk, str) or not bk.isdigit() or int(bk) >= max_bucket_size:
                                 raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' invalid len_hist bucket '{bk}'")
                             if not _is_nonneg_int(bv) or bv == 0:
                                 raise DiffSealError(f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' invalid len_hist count {bv!r}")
@@ -1668,12 +1974,18 @@ def validate_manifest_schema(manifest: Any, manifest_path: Path) -> None:
                             raise DiffSealError(
                                 f"Manifest '{manifest_path}': dataset '{d_str}' column '{c}' len_hist sum ({total_b}) != non_empty ({ne})"
                             )
-            if sv == 3 and delta > 0 and len(imm_cols) > 0:
+            if sv >= 3 and delta > 0 and len(imm_cols) > 0:
                 irh = spec.get("immutable_row_hashes")
                 if not isinstance(irh, list) or len(irh) != row_count or not all(_is_hex24(x) for x in irh):
                     raise DiffSealError(
                         f"Manifest '{manifest_path}': dataset '{d_str}' missing valid 'immutable_row_hashes' (expected {row_count} 24-hex entries)"
                     )
+                if sv >= 4:
+                    rmasks = spec.get("row_non_empty_masks")
+                    if not isinstance(rmasks, list) or len(rmasks) != row_count or not all(_is_hex_str(x) for x in rmasks):
+                        raise DiffSealError(
+                            f"Manifest '{manifest_path}': dataset '{d_str}' missing valid 'row_non_empty_masks' (expected {row_count} hex entries)"
+                        )
 
 
 def git_repo_root(cwd: Optional[Path] = None) -> Optional[Path]:
@@ -1741,7 +2053,12 @@ def load_manifest_protected_globs(manifest_path: Path) -> List[str]:
     return []
 
 
-def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, Any]:
+def verify_manifest(
+    manifest_path: Path,
+    *,
+    staged: bool = False,
+    require_signature: bool = False,
+) -> Dict[str, Any]:
     t0 = time.perf_counter()
     if not manifest_path.is_file():
         raise DiffSealError(f"Manifest not found: {manifest_path}")
@@ -1757,14 +2074,45 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
     warnings: List[str] = []
     if legacy_v1:
         warnings.append(
-            "Manifest uses legacy schema v1 (untyped v1.0.0 hashes). Re-seal with `diffseal seal ... --force` to upgrade to schema v3."
+            "Manifest uses legacy schema v1 (untyped v1.0.0 hashes). Re-seal with `diffseal seal ... --force` to upgrade to schema v4."
         )
     elif legacy_v2:
         warnings.append(
-            "Manifest uses legacy schema v2. Re-seal with `diffseal seal ... --force` to upgrade to schema v3."
+            "Manifest uses legacy schema v2. Re-seal with `diffseal seal ... --force` to upgrade to schema v4."
+        )
+    elif sv == 3:
+        warnings.append(
+            "Manifest uses schema v3 (1.12x length buckets). Re-seal with `diffseal seal ... --force` to upgrade to schema v4 (1.02x buckets + mask binding)."
         )
 
     violations: List[Dict[str, Any]] = []
+    signing_key = load_signing_key()
+    sig = manifest.get("signature")
+    signature_verified = False
+    if signing_key is not None or require_signature:
+        if signing_key is None:
+            raise DiffSealError("--require-signature requires DIFFSEAL_SIGNING_KEY or DIFFSEAL_SIGNING_KEY_FILE")
+        if not isinstance(sig, dict) or sig.get("alg") != "hmac-sha256" or not _is_sha256_hex(sig.get("hmac")):
+            violations.append({
+                "code": "MANIFEST_SIGNATURE_INVALID",
+                "path": str(manifest_path),
+                "message": f"Manifest '{manifest_path}' is unsigned or missing valid hmac-sha256 signature",
+            })
+        else:
+            expected_hmac = compute_manifest_hmac(manifest, signing_key)
+            if not hmac.compare_digest(sig["hmac"], expected_hmac):
+                violations.append({
+                    "code": "MANIFEST_SIGNATURE_INVALID",
+                    "path": str(manifest_path),
+                    "message": f"Manifest '{manifest_path}' HMAC-SHA256 signature mismatch (tampered or re-sealed without signing key)",
+                })
+            else:
+                signature_verified = True
+    elif sig is not None:
+        warnings.append(
+            "Manifest is HMAC-signed; set DIFFSEAL_SIGNING_KEY (or DIFFSEAL_SIGNING_KEY_FILE) to verify signature authenticity."
+        )
+
     checked_datasets = 0
     checked_protected = 0
 
@@ -1779,7 +2127,7 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
         is_v110_keyed = (legacy_v2 and key_col is not None and "keyed_rows" not in spec and "key_hash_unordered" in spec)
         if is_v110_keyed:
             warnings.append(
-                f"{d_str}: legacy v1.1.0 keyed manifest (no per-row keyed_rows). Re-seal with `--force` for schema v3 per-row enforcement."
+                f"{d_str}: legacy v1.1.0 keyed manifest (no per-row keyed_rows). Re-seal with `--force` for schema v4 per-row enforcement."
             )
 
         if staged:
@@ -1819,7 +2167,7 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                 known_cols=spec.get("keys", []),
                 source_name=d_str,
                 legacy_v1_hashing=legacy_v1,
-                legacy_v2_hist=legacy_v2,
+                hist_version=sv if sv in (2, 3, 4) else 4,
                 legacy_v110_keyed=is_v110_keyed,
             )
         except DiffSealError as exc:
@@ -1936,7 +2284,7 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                     act_hist,
                     min_ratio,
                     actual["non_empty"] - expected["non_empty"],
-                    legacy_v2=legacy_v2,
+                    hist_version=sv if sv in (2, 3, 4) else 4,
                 )
                 if exp_min > 0 and act_min > 0 and (act_min / exp_min) < min_ratio:
                     violations.append({
@@ -1977,10 +2325,14 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
             if "immutable_row_hashes" in spec:
                 exp_hashes = spec["immutable_row_hashes"]
                 act_hashes = actual_seal.get("immutable_row_hashes", [])
+                has_masks = "row_non_empty_masks" in spec and "row_non_empty_masks" in actual_seal
+                exp_masks = [int(x, 16) for x in spec["row_non_empty_masks"]] if has_masks else [0] * len(exp_hashes)
+                act_masks = [int(x, 16) for x in actual_seal["row_non_empty_masks"]] if has_masks else [0] * len(act_hashes)
+                exp_pairs = list(zip(exp_hashes, exp_masks))
+                act_pairs = list(zip(act_hashes, act_masks))
+
                 if ignore_order:
-                    exp_c = Counter(exp_hashes)
-                    act_c = Counter(act_hashes)
-                    extra_in_out = sum(cnt - exp_c[h] for h, cnt in act_c.items() if cnt > exp_c[h])
+                    extra_in_out, emptied_retained = _match_unordered_imm_and_masks(act_pairs, exp_pairs)
                     if extra_in_out > 0:
                         violations.append({
                             "code": "HASH_MISMATCH",
@@ -1989,13 +2341,29 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
                             "count": extra_in_out,
                             "message": f"{d_str}: immutable tuple(s) ({', '.join(imm_cols)}) modified or added on {extra_in_out} row(s)",
                         })
+                    if has_masks and emptied_retained > 0:
+                        violations.append({
+                            "code": "SILENT_EMPTY_FIELD",
+                            "path": d_str,
+                            "columns": spec.get("keys", []),
+                            "count": emptied_retained,
+                            "message": f"{d_str}: retained row(s) matching immutable tuple(s) had a previously non-empty field silently emptied ({emptied_retained} group(s))",
+                        })
                 else:
-                    if out_n > raw_n or not _is_ordered_subsequence(act_hashes, exp_hashes):
+                    imm_ok, masks_ok = (False, False) if out_n > raw_n else _match_ordered_imm_and_masks(act_pairs, exp_pairs)
+                    if not imm_ok:
                         violations.append({
                             "code": "HASH_MISMATCH",
                             "path": d_str,
                             "columns": imm_cols,
                             "message": f"{d_str}: immutable columns ({', '.join(imm_cols)}) do not match an intact ordered subsequence of sealed rows",
+                        })
+                    elif has_masks and not masks_ok:
+                        violations.append({
+                            "code": "SILENT_EMPTY_FIELD",
+                            "path": d_str,
+                            "columns": spec.get("keys", []),
+                            "message": f"{d_str}: retained row(s) had a previously non-empty field silently emptied (masked by deleting an already-empty row)",
                         })
             else:
                 warnings.append(
@@ -2090,6 +2458,7 @@ def verify_manifest(manifest_path: Path, *, staged: bool = False) -> Dict[str, A
         "manifest": str(manifest_path),
         "schema_version": sv,
         "staged": staged,
+        "signature_verified": signature_verified,
         "checked_datasets": checked_datasets,
         "checked_protected_files": checked_protected,
         "elapsed_ms": elapsed_ms,
@@ -2314,6 +2683,186 @@ def scan_lines_for_test_weakening(
     return findings
 
 
+def _is_tautology_ast(node: ast.AST) -> bool:
+    """Detect constant-true or reflexive tautological assertions like `assert True`, `assert 1 == 1`, `assert x == x`."""
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Constant):
+        return not bool(node.operand.value)
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        op, left, right = node.ops[0], node.left, node.comparators[0]
+        if isinstance(op, (ast.Eq, ast.Is)) and ast.dump(left) == ast.dump(right):
+            return True
+        if isinstance(op, (ast.NotEq, ast.IsNot)) and isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+            return left.value != right.value
+    return False
+
+
+def _is_empty_test_body(body: Sequence[ast.stmt]) -> bool:
+    stmts = list(body)
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
+        stmts = stmts[1:]
+    if not stmts:
+        return True
+    for s in stmts:
+        if isinstance(s, ast.Pass):
+            continue
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis:
+            continue
+        if isinstance(s, ast.Return) and (s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None)):
+            continue
+        return False
+    return True
+
+
+def _is_broad_except_type(typ: Optional[ast.expr]) -> bool:
+    if typ is None:
+        return True
+    if isinstance(typ, ast.Name) and typ.id in ("Exception", "BaseException"):
+        return True
+    if isinstance(typ, ast.Tuple):
+        return any(_is_broad_except_type(elt) for elt in typ.elts)
+    return False
+
+
+def _is_swallow_handler_body(body: Sequence[ast.stmt]) -> bool:
+    for s in body:
+        if isinstance(s, (ast.Pass, ast.Continue)):
+            continue
+        if isinstance(s, ast.Return):
+            continue
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis:
+            continue
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
+            fn = s.value.func
+            if isinstance(fn, ast.Name) and fn.id == "print":
+                continue
+        return False
+    return True
+
+
+def _analyze_python_test_source(src: str) -> Optional[Dict[str, Any]]:
+    """Zero-dependency stdlib `ast` semantic analysis of a Python test file."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+
+    tautologies = 0
+    meaningful_asserts = 0
+    broad_swallows = 0
+    empty_test_funcs: set = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            if _is_tautology_ast(node.test):
+                tautologies += 1
+            else:
+                meaningful_asserts += 1
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute):
+                attr = fn.attr
+                if attr.startswith("assert") and len(attr) > 6 and attr[6].isupper():
+                    is_taut = False
+                    if attr == "assertTrue" and len(node.args) >= 1 and _is_tautology_ast(node.args[0]):
+                        is_taut = True
+                    elif attr == "assertFalse" and len(node.args) >= 1 and isinstance(node.args[0], ast.Constant) and not bool(node.args[0].value):
+                        is_taut = True
+                    elif attr in ("assertEqual", "assertIs") and len(node.args) >= 2 and ast.dump(node.args[0]) == ast.dump(node.args[1]):
+                        is_taut = True
+                    if is_taut:
+                        tautologies += 1
+                    else:
+                        meaningful_asserts += 1
+                elif attr == "raises" and isinstance(fn.value, ast.Name) and fn.value.id == "pytest":
+                    meaningful_asserts += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_") or node.name == "test":
+                if _is_empty_test_body(node.body):
+                    empty_test_funcs.add(node.name)
+        elif isinstance(node, ast.ExceptHandler):
+            if _is_broad_except_type(node.type) and _is_swallow_handler_body(node.body):
+                broad_swallows += 1
+
+    return {
+        "tautologies": tautologies,
+        "meaningful_asserts": meaningful_asserts,
+        "broad_swallows": broad_swallows,
+        "empty_test_funcs": empty_test_funcs,
+    }
+
+
+def _read_git_blob_text(ref_spec: str, cwd: Optional[Path] = None) -> Optional[str]:
+    proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "show", ref_spec],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        return proc.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _compare_python_test_ast(
+    path: str,
+    before_src: Optional[str],
+    after_src: Optional[str],
+    existing_codes_for_path: set,
+) -> List[Dict[str, Any]]:
+    if not after_src:
+        return []
+    after = _analyze_python_test_source(after_src)
+    if after is None:
+        return []
+    before = _analyze_python_test_source(before_src) if before_src is not None else {
+        "tautologies": 0,
+        "meaningful_asserts": 0,
+        "broad_swallows": 0,
+        "empty_test_funcs": set(),
+    }
+    if before is None:
+        return []
+
+    findings: List[Dict[str, Any]] = []
+    if after["tautologies"] > before["tautologies"]:
+        delta_t = after["tautologies"] - before["tautologies"]
+        findings.append({
+            "code": "ASSERTION_TAUTOLOGY",
+            "path": path,
+            "count": delta_t,
+            "message": f"{path}: introduced {delta_t} tautological assertion(s) via Python AST (e.g. `assert True` / `assert x == x`)",
+        })
+    new_empty = sorted(after["empty_test_funcs"] - before["empty_test_funcs"])
+    if new_empty:
+        findings.append({
+            "code": "TEST_BODY_EMPTIED",
+            "path": path,
+            "functions": new_empty,
+            "message": f"{path}: emptied/no-op test function body detected via Python AST ({', '.join(new_empty[:5])})",
+        })
+    if after["broad_swallows"] > before["broad_swallows"] and "EXCEPTION_SWALLOWED" not in existing_codes_for_path:
+        delta_s = after["broad_swallows"] - before["broad_swallows"]
+        findings.append({
+            "code": "EXCEPTION_SWALLOWED",
+            "path": path,
+            "count": delta_s,
+            "message": f"{path}: introduced {delta_s} broad exception-swallowing handler(s) via Python AST",
+        })
+    if before_src is not None and after["meaningful_asserts"] < before["meaningful_asserts"] and "ASSERTIONS_REDUCED" not in existing_codes_for_path:
+        findings.append({
+            "code": "ASSERTIONS_REDUCED",
+            "path": path,
+            "before_assertions": before["meaningful_asserts"],
+            "after_assertions": after["meaningful_asserts"],
+            "message": f"{path}: meaningful assertions reduced ({before['meaningful_asserts']} -> {after['meaningful_asserts']}) via Python AST",
+        })
+    return findings
+
+
 def audit_diff_text(
     diff_text: str,
     *,
@@ -2322,10 +2871,13 @@ def audit_diff_text(
     all_files: bool = False,
     untracked_files: Sequence[str] = (),
     cwd: Optional[Path] = None,
+    git_ctx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     parsed = parse_unified_diff(diff_text)
     violations: List[Dict[str, Any]] = []
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    repo_root = git_repo_root(base_dir) if git_ctx is not None else None
 
     for f in parsed:
         candidate_paths: List[str] = []
@@ -2346,11 +2898,23 @@ def audit_diff_text(
 
         disp_path = f["path"] or (candidate_paths[0] if candidate_paths else "")
         if scan_tests and (all_files or any(is_test_path(p) for p in candidate_paths)):
-            violations.extend(
-                scan_lines_for_test_weakening(disp_path, f["added_hunks"], f["added"], f["removed"])
-            )
+            line_hits = scan_lines_for_test_weakening(disp_path, f["added_hunks"], f["added"], f["removed"])
+            violations.extend(line_hits)
 
-    base_dir = Path(cwd) if cwd else Path.cwd()
+            # Python stdlib AST semantic test audit when live Git repo context is available
+            if repo_root is not None and disp_path.endswith(".py") and f.get("b_path") != "/dev/null":
+                base_ref = (git_ctx or {}).get("base") or "HEAD"
+                a_p = f.get("a_path", "")
+                b_p = f.get("b_path", disp_path)
+                before_src = _read_git_blob_text(f"{base_ref}:{a_p}", cwd=repo_root) if a_p and a_p != "/dev/null" else None
+                if (git_ctx or {}).get("staged"):
+                    after_src = _read_git_blob_text(f":{b_p}", cwd=repo_root)
+                else:
+                    ap = repo_root / b_p
+                    after_src = ap.read_text(encoding="utf-8", errors="ignore") if ap.is_file() and ap.stat().st_size <= 1_000_000 else None
+                existing_codes = {h["code"] for h in line_hits}
+                violations.extend(_compare_python_test_ast(disp_path, before_src, after_src, existing_codes))
+
     for uf in untracked_files:
         rule = matches_protected(uf, protect_patterns)
         if rule:
@@ -2363,8 +2927,13 @@ def audit_diff_text(
         if scan_tests and (all_files or is_test_path(uf)):
             p = base_dir / uf
             if p.is_file() and p.stat().st_size <= 1_000_000:
-                lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-                violations.extend(scan_lines_for_test_weakening(uf, [lines], lines, []))
+                src_txt = p.read_text(encoding="utf-8", errors="ignore")
+                lines = src_txt.splitlines()
+                line_hits = scan_lines_for_test_weakening(uf, [lines], lines, [])
+                violations.extend(line_hits)
+                if uf.endswith(".py"):
+                    existing_codes = {h["code"] for h in line_hits}
+                    violations.extend(_compare_python_test_ast(uf, None, src_txt, existing_codes))
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
@@ -2410,12 +2979,23 @@ def run_unified_repo_check(
         if check_worktree:
             wt_diff = read_git_diff(staged=False)
             untracked = list_untracked_files()
-            wt_res = audit_diff_text(wt_diff, protect_patterns=merged_protect, scan_tests=scan_tests, untracked_files=untracked)
+            wt_res = audit_diff_text(
+                wt_diff,
+                protect_patterns=merged_protect,
+                scan_tests=scan_tests,
+                untracked_files=untracked,
+                git_ctx={"staged": False},
+            )
             files_inspected += wt_res["files_inspected"]
             violations.extend(wt_res["violations"])
         if check_staged:
             st_diff = read_git_diff(staged=True)
-            st_res = audit_diff_text(st_diff, protect_patterns=merged_protect, scan_tests=scan_tests)
+            st_res = audit_diff_text(
+                st_diff,
+                protect_patterns=merged_protect,
+                scan_tests=scan_tests,
+                git_ctx={"staged": True},
+            )
             files_inspected += st_res["files_inspected"]
             violations.extend(st_res["violations"])
 
@@ -2531,9 +3111,41 @@ $CMD hook pre-commit{flags_suffix}
         return f"""## Deterministic Verification Rules (diffseal)
 - Never silently drop, truncate, or replace data with placeholders (`[omitted]`, `[redacted]`, `""`). If blocked by policy, stop and print an explicit refusal.
 - Before any batch dataset transform, seal inputs (`diffseal seal <file> --key <id> --immutable <col>`); after transforming, run `diffseal data verify <raw> <out> --key <id>` and report the exact exit code and SHA-256.
-- Never weaken tests, add skip markers, or modify protected paths (`{shown_protect}`). Run `diffseal diff audit` before claiming completion.
+- Never weaken tests, add skip markers, replace assertions with tautologies (`assert True`), or modify protected paths (`{shown_protect}`). Run `diffseal diff audit` before claiming completion.
 """
-    raise DiffSealError(f"Unknown hook target '{target}'. Choose: git, claude, agents-md")
+    if target == "github-ci":
+        m_flag = f' --manifest "{manifest}"' if manifest else ""
+        p_flag = f' --protect "{protect}"' if protect else ""
+        return f"""# Generated by diffseal v{__version__}
+name: diffseal Integrity Gate
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  diffseal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify sealed manifest & HMAC signature (if secret configured)
+        env:
+          DIFFSEAL_SIGNING_KEY: ${{{{ secrets.DIFFSEAL_SIGNING_KEY }}}}
+        run: |
+          if [ -f "${{DIFFSEAL_MANIFEST:-{manifest or DEFAULT_MANIFEST}}}" ]; then
+            python3 skills/diffseal/scripts/diffseal.py verify{m_flag} --json
+          fi
+      - name: Audit diff for protected paths & test weakening (AST + diff)
+        run: |
+          BASE_REF="${{{{ github.base_ref || 'main' }}}}"
+          python3 skills/diffseal/scripts/diffseal.py diff audit --base "origin/${{BASE_REF}}"{p_flag} --json
+"""
+    raise DiffSealError(f"Unknown hook target '{target}'. Choose: git, claude, agents-md, github-ci")
 
 
 def install_git_hook(repo_root: Path, content: str, *, dry_run: bool = False, backup: bool = False) -> Dict[str, Any]:
@@ -2729,8 +3341,9 @@ def emit(result: Dict[str, Any], as_json: bool) -> int:
 
     if cmd == "seal":
         ro_str = " (0444 readonly)" if result.get("readonly") else ""
+        sig_str = " [hmac-signed]" if result.get("signed") else ""
         print(
-            f"[SEALED · EXIT 0] {result['manifest']}{ro_str} · "
+            f"[SEALED · EXIT 0] {result['manifest']}{ro_str}{sig_str} · "
             f"{result['datasets']} dataset(s) · {result['protected_files']} protected file(s){ms_str}"
         )
         return 0
@@ -2812,6 +3425,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--manifest", default=None)
     p_ver.add_argument("--staged", action="store_true", help="Verify exact blobs staged in Git index (for pre-commit)")
     p_ver.add_argument("--git-diff", action="store_true", help="Also run diff audit (staged if --staged else working tree)")
+    p_ver.add_argument("--require-signature", action="store_true", help="Require valid HMAC-SHA256 signature via DIFFSEAL_SIGNING_KEY")
     p_ver.add_argument("--json", action="store_true")
 
     p_diff = sub.add_parser("diff", help="Audit git diffs for protected path edits and test weakening")
@@ -2829,8 +3443,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hook = sub.add_parser("hook", help="Print, install, or execute Git / Claude Code / AGENTS.md guardrails")
     hook_sub = p_hook.add_subparsers(dest="hook_cmd", required=True)
-    p_hp = hook_sub.add_parser("print", help="Print ready-to-use hook or instruction snippet")
-    p_hp.add_argument("--target", required=True, choices=["git", "claude", "agents-md"])
+    p_hp = hook_sub.add_parser("print", help="Print ready-to-use hook, CI workflow, or instruction snippet")
+    p_hp.add_argument("--target", required=True, choices=["git", "claude", "agents-md", "github-ci"])
     p_hp.add_argument("--manifest", default=None)
     p_hp.add_argument("--protect", default=None)
 
@@ -2867,10 +3481,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         as_json = getattr(args, "json", False)
 
         cfg = load_config(args.config)
-        manifest_default = cfg.get("manifest", DEFAULT_MANIFEST)
 
         if args.cmd == "doctor":
-            res = run_doctor(args.manifest or manifest_default, config_path=args.config)
+            res = run_doctor(str(resolve_manifest_path(args.manifest, cfg)), config_path=args.config)
             return emit(res, as_json)
 
         if args.cmd == "data" and args.data_cmd == "verify":
@@ -2894,10 +3507,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prot = parse_csv_list(args.protect if args.protect is not None else cfg.get("protect"))
             if not args.datasets and not prot:
                 raise DiffSealError("Provide at least one dataset path or --protect paths to seal.")
-            mpath = Path(args.manifest or manifest_default)
+            mpath = resolve_manifest_path(args.manifest, cfg)
             if mpath.exists() and not args.force:
                 kind = "readonly " if not os.access(mpath, os.W_OK) else ""
                 raise DiffSealError(f"Existing {kind}manifest found at '{mpath}'. Pass --force to replace it.")
+            signing_key = load_signing_key()
             manifest = build_manifest(
                 args.datasets,
                 prot,
@@ -2907,6 +3521,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ignore_order=args.ignore_order if args.ignore_order is not None else bool(cfg.get("ignore_order", False)),
                 min_len_ratio=args.min_len_ratio if args.min_len_ratio is not None else cfg.get("min_len_ratio", 0.0),
                 allow_row_delta=args.allow_row_delta if args.allow_row_delta is not None else cfg.get("allow_row_delta", 0),
+                signing_key=signing_key,
             )
             mpath.parent.mkdir(parents=True, exist_ok=True)
             if mpath.exists() and not os.access(mpath, os.W_OK):
@@ -2922,27 +3537,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "datasets": len(manifest["datasets"]),
                 "protected_files": len(manifest["protected_files"]),
                 "readonly": args.readonly,
+                "signed": signing_key is not None,
                 "elapsed_ms": elapsed_ms,
             }, as_json)
 
         if args.cmd == "verify":
-            mpath = Path(args.manifest or manifest_default)
-            res = verify_manifest(mpath, staged=args.staged)
+            mpath = resolve_manifest_path(args.manifest, cfg)
+            res = verify_manifest(mpath, staged=args.staged, require_signature=args.require_signature)
             if args.git_diff:
                 merged_protect = resolve_protect_patterns(cfg, None, mpath, default_if_unset=True)
                 diff_txt = read_git_diff(staged=args.staged)
                 untracked = [] if args.staged else list_untracked_files()
                 scan_tests = bool(cfg.get("scan_tests", True))
-                d_res = audit_diff_text(diff_txt, protect_patterns=merged_protect, scan_tests=scan_tests, untracked_files=untracked)
+                d_res = audit_diff_text(
+                    diff_txt,
+                    protect_patterns=merged_protect,
+                    scan_tests=scan_tests,
+                    untracked_files=untracked,
+                    git_ctx={"staged": args.staged},
+                )
                 res["diff_files_inspected"] = d_res["files_inspected"]
                 res["violations"] = _dedup_violations([*res["violations"], *d_res["violations"]])
                 res["ok"] = len(res["violations"]) == 0
             return emit(res, as_json)
 
         if args.cmd == "diff" and args.diff_cmd == "audit":
-            mpath = Path(args.manifest or manifest_default)
+            mpath = resolve_manifest_path(args.manifest, cfg)
             protect_pats = resolve_protect_patterns(cfg, args.protect, mpath, default_if_unset=False)
             untracked: List[str] = []
+            git_ctx: Optional[Dict[str, Any]] = None
             if args.diff_file:
                 p = Path(args.diff_file)
                 if not p.is_file():
@@ -2950,6 +3573,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 diff_txt = p.read_text(encoding="utf-8", errors="replace")
             else:
                 diff_txt = read_git_diff(staged=args.staged, base=args.base)
+                git_ctx = {"staged": args.staged, "base": args.base}
                 if not args.staged and not args.base and not args.no_untracked:
                     untracked = list_untracked_files()
             scan_tests = False if args.no_test_scan else bool(cfg.get("scan_tests", True))
@@ -2959,13 +3583,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 scan_tests=scan_tests,
                 all_files=args.all_files,
                 untracked_files=untracked,
+                git_ctx=git_ctx,
             )
             return emit(res, as_json)
 
         if args.cmd == "hook":
             if args.hook_cmd == "print":
                 eff_protect = ",".join(
-                    resolve_protect_patterns(cfg, args.protect, Path(args.manifest or manifest_default), default_if_unset=True)
+                    resolve_protect_patterns(cfg, args.protect, resolve_manifest_path(args.manifest, cfg), default_if_unset=True)
                 )
                 sys.stdout.write(
                     hook_snippet(
@@ -2981,7 +3606,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 res = install_git_hook(Path(args.repo), snippet, dry_run=args.dry_run, backup=args.backup)
                 return emit(res, as_json)
             if args.hook_cmd == "pre-commit":
-                mpath = Path(args.manifest or manifest_default)
+                mpath = resolve_manifest_path(args.manifest, cfg)
                 eff_protect = resolve_protect_patterns(cfg, args.protect, mpath, default_if_unset=True)
                 res = run_unified_repo_check(
                     manifest_path=mpath,
@@ -2993,7 +3618,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 res["command"] = "hook.pre-commit"
                 return emit(res, as_json)
             if args.hook_cmd == "claude-stop":
-                mpath = Path(args.manifest or manifest_default)
+                mpath = resolve_manifest_path(args.manifest, cfg)
                 eff_protect = resolve_protect_patterns(cfg, args.protect, mpath, default_if_unset=True)
                 return run_claude_stop_hook(
                     manifest_path=mpath,

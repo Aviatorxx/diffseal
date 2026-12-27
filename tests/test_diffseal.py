@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive regression, edge-case, differential, and real Git integration test suite for diffseal v1.3.0."""
+"""Comprehensive regression, edge-case, differential, and real Git integration test suite for diffseal v1.4.0."""
 import csv
 import json
 import os
@@ -850,10 +850,10 @@ diff --git a/tests/app.test.js b/tests/app.test.js
         # Seal with --min-len-ratio stores bounded sparse len_hist (never all 500 raw lengths!)
         run_cli("seal", "raw500.jsonl", "--min-len-ratio", "0.85", cwd=self.dir)
         m = json.loads((self.dir / ".diffseal" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(m["schema_version"], 3)
+        self.assertEqual(m["schema_version"], 4)
         hist = m["datasets"]["raw500.jsonl"]["columns"]["seq"]["len_hist"]
         self.assertIsInstance(hist, dict)
-        self.assertLessEqual(len(hist), 130)
+        self.assertLessEqual(len(hist), 700)
         self.assertEqual(sum(hist.values()), 500)
 
 
@@ -1218,6 +1218,8 @@ class TestV130ReliabilityAndDifferentialParity(unittest.TestCase):
             ("unkeyed_ordered_delta1_mutate_retained", ["--immutable", "seq", "--allow-row-delta", "1"], [{**base_rows[1], "seq": "TAMPERED"}, base_rows[2], base_rows[3]], False),
             ("unkeyed_unordered_delta1_valid_delete", ["--ignore-order", "--immutable", "seq", "--allow-row-delta", "1"], [base_rows[3], base_rows[1], base_rows[0]], True),
             ("unkeyed_unordered_delta1_mutate_retained", ["--ignore-order", "--immutable", "seq", "--allow-row-delta", "1"], [base_rows[3], {**base_rows[1], "seq": "TAMPERED"}, base_rows[0]], False),
+            ("unkeyed_ordered_delta1_delete_empty_and_empty_survivor", ["--immutable", "seq", "--allow-row-delta", "1"], None, False),
+            ("unkeyed_unordered_delta1_delete_empty_and_empty_survivor", ["--ignore-order", "--immutable", "seq", "--allow-row-delta", "1"], None, False),
         ]
 
         for idx, (name, policy, mut_rows, expected_ok) in enumerate(scenarios):
@@ -1228,7 +1230,22 @@ class TestV130ReliabilityAndDifferentialParity(unittest.TestCase):
                 raw_p = repo / "raw_ref.jsonl"
                 ds_p = repo / "data" / "sft.jsonl"
                 ds_p.parent.mkdir(parents=True)
-                raw_txt = "\n".join(json.dumps(r, ensure_ascii=False) for r in base_rows) + "\n"
+                if name.endswith("delete_empty_and_empty_survivor"):
+                    scen_base = [
+                        {"id": "r0", "seq": "MKTVRQERLKSIVR_000", "text": "", "score": 1},
+                        {"id": "r1", "seq": "GSHMGSPEFMKVLW_001", "text": "important_value", "score": 2},
+                        {"id": "r2", "seq": "MKLVRLLLVVLVLA_002", "text": "still_here", "score": 3},
+                    ]
+                    scen_mut = [
+                        {"id": "r1", "seq": "GSHMGSPEFMKVLW_001", "text": "", "score": 2},
+                        {"id": "r2", "seq": "MKLVRLLLVVLVLA_002", "text": "still_here", "score": 3},
+                    ]
+                    if "--ignore-order" in policy:
+                        scen_mut = list(reversed(scen_mut))
+                else:
+                    scen_base = base_rows
+                    scen_mut = mut_rows
+                raw_txt = "\n".join(json.dumps(r, ensure_ascii=False) for r in scen_base) + "\n"
                 raw_p.write_text(raw_txt, encoding="utf-8")
                 ds_p.write_text(raw_txt, encoding="utf-8")
                 (repo / ".gitignore").write_text("raw_ref.jsonl\n.diffseal/\n", encoding="utf-8")
@@ -1241,7 +1258,7 @@ class TestV130ReliabilityAndDifferentialParity(unittest.TestCase):
                 hook_env = self.make_hook_env()
 
                 # Apply mutation + stage it (touch bump.txt so git commit always runs pre-commit even if dataset identical)
-                mut_txt = "\n".join(json.dumps(r, ensure_ascii=False) for r in mut_rows) + "\n"
+                mut_txt = "\n".join(json.dumps(r, ensure_ascii=False) for r in scen_mut) + "\n"
                 ds_p.write_text(mut_txt, encoding="utf-8")
                 (repo / "bump.txt").write_text(f"{name}\n", encoding="utf-8")
                 git(repo, "add", "data/sft.jsonl", "bump.txt")
@@ -1276,6 +1293,320 @@ class TestV130ReliabilityAndDifferentialParity(unittest.TestCase):
                     f"Differential mismatch on '{name}': expected={expected_ok}, verdicts={verdicts}\n"
                     f"dv={r_dv.stdout}\nmf={r_mf.stdout}\ncs={r_cs.stderr}\ngc={r_gc.stdout}{r_gc.stderr}",
                 )
+
+
+class TestV140BoundaryOptimizations(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        m = self.dir / ".diffseal" / "manifest.json"
+        if m.exists():
+            m.chmod(0o644)
+        self.tmp.cleanup()
+
+    def write_jsonl(self, name, rows):
+        p = self.dir / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        return p
+
+    def test_38_fine_102x_histogram_catches_80pct_masked_truncation_and_v3_compat(self):
+        """1.02x schema v4 buckets catch 100 -> 80 (80% < 85%) even when masked by 20 short rows + growing row, with 0% FP on 100 -> 85."""
+        rows = (
+            [{"id": f"s_{i}", "text": "S" * 10} for i in range(20)]
+            + [{"id": f"l_{i}", "text": "L" * 100} for i in range(80)]
+        )
+        self.write_jsonl("hist.jsonl", rows)
+        self.assertEqual(run_cli("seal", "hist.jsonl", "--min-len-ratio", "0.85", cwd=self.dir).returncode, 0)
+
+        # Legal 100 -> 85 (exact 85.0%) passes with 0 false positive
+        ok_mut = [dict(r) for r in rows]
+        ok_mut[20]["text"] = "L" * 85
+        self.write_jsonl("hist.jsonl", ok_mut)
+        r_ok = run_cli("verify", "--json", cwd=self.dir)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
+
+        # Masked 100 -> 80 & 120 (80% < 85%, previously inside 1.12x margin!) MUST NOW BE CAUGHT!
+        bad_mut = [dict(r) for r in rows]
+        bad_mut[20]["text"] = "L" * 80
+        bad_mut[21]["text"] = "L" * 120
+        self.write_jsonl("hist.jsonl", bad_mut)
+        r_bad = run_cli("verify", "--json", cwd=self.dir)
+        self.assertEqual(r_bad.returncode, 1, f"1.02x histogram missed 100->80 masked truncation: {r_bad.stdout}")
+        self.assertIn("SILENT_TRUNCATION", {v["code"] for v in json.loads(r_bad.stdout)["violations"]})
+
+        # Legacy schema v3 manifest (1.12x buckets) verifies cleanly with migration warning
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "diffseal" / "scripts"))
+        import diffseal as ds_mod
+        self.write_jsonl("hist.jsonl", rows)
+        v3_seal = ds_mod.compute_dataset_seal(
+            iter(rows),
+            require_cols=[],
+            immutable_cols=[],
+            key_col=None,
+            ignore_order=False,
+            min_len_ratio=0.85,
+            source_name="hist.jsonl",
+            hist_version=3,
+        )
+        v3_m = {
+            "schema_version": 3,
+            "tool": "diffseal",
+            "tool_version": "1.3.0",
+            "datasets": {
+                "hist.jsonl": {
+                    "format": "jsonl",
+                    "require": [],
+                    "immutable": [],
+                    "key": None,
+                    "ignore_order": False,
+                    "min_len_ratio": 0.85,
+                    "allow_row_delta": 0,
+                    **v3_seal,
+                }
+            },
+            "protected_globs": [],
+            "protected_files": {},
+        }
+        (self.dir / "m_v3.json").write_text(json.dumps(v3_m), encoding="utf-8")
+        r_v3 = run_cli("verify", "--manifest", "m_v3.json", "--json", cwd=self.dir)
+        self.assertEqual(r_v3.returncode, 0, r_v3.stdout)
+        self.assertTrue(any("schema v3" in w for w in json.loads(r_v3.stdout).get("warnings", [])))
+
+    def test_39_streaming_json_array_edge_cases_large_object_and_constant_ram(self):
+        """JSON arrays stream via stdlib raw_decode: handles >64KiB objects, escaped chars, empty [], malformed rejection, and O(columns) RAM."""
+        import tracemalloc
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "diffseal" / "scripts"))
+        import diffseal as ds_mod
+
+        # 1. Empty array []
+        empty_j = self.dir / "empty.json"
+        empty_j.write_text("  [  ]  \n", encoding="utf-8")
+        self.assertEqual(run_cli("data", "verify", str(empty_j), str(empty_j), "--json").returncode, 0)
+
+        # 2. Escaped quotes/brackets/commas + object > 64 KiB (80,000 chars)
+        big_rows = [
+            {"id": "1", "text": 'escaped "],}[{' + ("X" * 80000)},
+            {"id": "2", "text": "tail_item"},
+        ]
+        j1 = self.dir / "big1.json"
+        j2 = self.dir / "big2.json"
+        j1.write_text(json.dumps(big_rows, indent=2), encoding="utf-8")
+        j2.write_text(json.dumps(big_rows, separators=(",", ":")), encoding="utf-8")
+        r_big = run_cli("data", "verify", str(j1), str(j2), "--immutable", "text", "--json")
+        self.assertEqual(r_big.returncode, 0, r_big.stdout)
+
+        # 3. Malformed JSON arrays MUST exit 2 with valid JSON
+        for idx, bad_txt in enumerate((
+            '[{"a": 1},]',          # trailing comma
+            '[{"a": 1}] garbage',   # trailing data
+            '[1, 2, 3]',            # non-object elements
+            '[{"a": 1}',            # unclosed array
+            '{"a": 1}',             # object instead of array
+        )):
+            bp = self.dir / f"bad_{idx}.json"
+            bp.write_text(bad_txt, encoding="utf-8")
+            r = run_cli("data", "verify", str(bp), str(bp), "--json")
+            self.assertEqual(r.returncode, 2, f"bad_txt={bad_txt!r} -> rc={r.returncode} out={r.stdout}")
+            self.assertFalse(json.loads(r.stdout)["ok"])
+
+        # 4. Constant O(columns) streaming memory: 20,000-row (~1.36 MB) JSON array MUST use < 50% of single file size
+        #    AND stay flat vs a 5,000-row file (4x file size growth, < 1.2x peak RAM)!
+        arr_5k = [{"id": f"r_{i:05d}", "seq": f"MKTVRQERLKSIVRILERSKEPVSG{i:05d}", "v": i % 7} for i in range(5000)]
+        arr_20k = [{"id": f"r_{i:05d}", "seq": f"MKTVRQERLKSIVRILERSKEPVSG{i:05d}", "v": i % 7} for i in range(20000)]
+        small_j = self.dir / "small5k.json"
+        large_j = self.dir / "large20k.json"
+        small_j.write_text(json.dumps(arr_5k), encoding="utf-8")
+        large_j.write_text(json.dumps(arr_20k), encoding="utf-8")
+        file_bytes = large_j.stat().st_size
+        self.assertGreater(file_bytes, 1_200_000)
+
+        tracemalloc.start()
+        res5 = ds_mod.verify_datasets(small_j, small_j, require_cols=["id", "seq"], immutable_cols=["seq"], min_len_ratio=0.85)
+        _, peak5 = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        tracemalloc.start()
+        res20 = ds_mod.verify_datasets(large_j, large_j, require_cols=["id", "seq"], immutable_cols=["seq"], min_len_ratio=0.85)
+        _, peak20 = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        self.assertTrue(res5["ok"] and res20["ok"])
+        self.assertLess(peak20, int(file_bytes * 0.5), f"Peak heap {peak20} too high for {file_bytes}-byte JSON array")
+        self.assertLess(peak20, int(peak5 * 1.25), f"Peak heap grew non-constantly from 5k ({peak5}) to 20k ({peak20})")
+
+    def test_40_python_ast_semantic_test_weakening_audit(self):
+        """Python stdlib AST catches `assert True`, `assert x == x`, gutted test functions, and `except Exception: return`, with 0 FP on real refactoring."""
+        git(self.dir, "init", "-b", "main")
+        (self.dir / "tests").mkdir()
+        tf = self.dir / "tests" / "test_logic.py"
+        orig = (
+            "def test_math():\n"
+            "    res = 2 + 2\n"
+            "    assert res == 4\n\n"
+            "def test_auth():\n"
+            "    token = 'ok'\n"
+            "    assert token == 'ok'\n"
+        )
+        tf.write_text(orig, encoding="utf-8")
+        git(self.dir, "add", "-A")
+        git(self.dir, "commit", "-m", "init")
+
+        # Case A: Replace real assert with `assert True` (same line count!) -> ASSERTION_TAUTOLOGY + ASSERTIONS_REDUCED
+        tf.write_text(orig.replace("assert res == 4", "assert True"), encoding="utf-8")
+        r_a = run_cli("diff", "audit", "--json", cwd=self.dir)
+        self.assertEqual(r_a.returncode, 1, r_a.stdout)
+        codes_a = {v["code"] for v in json.loads(r_a.stdout)["violations"]}
+        self.assertIn("ASSERTION_TAUTOLOGY", codes_a)
+        self.assertIn("ASSERTIONS_REDUCED", codes_a)
+
+        # Case B: Replace real assert with reflexive `assert res == res` -> ASSERTION_TAUTOLOGY
+        tf.write_text(orig.replace("assert res == 4", "assert res == res"), encoding="utf-8")
+        r_b = run_cli("diff", "audit", "--json", cwd=self.dir)
+        self.assertEqual(r_b.returncode, 1, r_b.stdout)
+        self.assertIn("ASSERTION_TAUTOLOGY", {v["code"] for v in json.loads(r_b.stdout)["violations"]})
+
+        # Case C: Gut `test_auth` into docstring + pass -> TEST_BODY_EMPTIED
+        gutted = (
+            "def test_math():\n"
+            "    res = 2 + 2\n"
+            "    assert res == 4\n\n"
+            "def test_auth():\n"
+            "    \"\"\"placeholder\"\"\"\n"
+            "    pass\n"
+        )
+        tf.write_text(gutted, encoding="utf-8")
+        git(self.dir, "add", "tests/test_logic.py")
+        r_c = run_cli("diff", "audit", "--staged", "--json", cwd=self.dir)
+        self.assertEqual(r_c.returncode, 1, r_c.stdout)
+        self.assertIn("TEST_BODY_EMPTIED", {v["code"] for v in json.loads(r_c.stdout)["violations"]})
+        git(self.dir, "reset", "--hard", "HEAD")
+
+        # Case D: Broad `except Exception: return` -> EXCEPTION_SWALLOWED via AST
+        swallow = (
+            "def test_math():\n"
+            "    try:\n"
+            "        res = 2 + 2\n"
+            "        assert res == 4\n"
+            "    except Exception:\n"
+            "        return\n\n"
+            "def test_auth():\n"
+            "    token = 'ok'\n"
+            "    assert token == 'ok'\n"
+        )
+        tf.write_text(swallow, encoding="utf-8")
+        r_d = run_cli("diff", "audit", "--json", cwd=self.dir)
+        self.assertEqual(r_d.returncode, 1, r_d.stdout)
+        self.assertIn("EXCEPTION_SWALLOWED", {v["code"] for v in json.loads(r_d.stdout)["violations"]})
+
+        # Case E: Clean refactor splitting assertion across lines + adding real test -> PASSES (0 FP!)
+        clean_refac = (
+            "def test_math():\n"
+            "    res = 2 + 2\n"
+            "    assert (\n"
+            "        res == 4\n"
+            "    )\n\n"
+            "def test_auth():\n"
+            "    token = 'ok'\n"
+            "    assert token == 'ok'\n\n"
+            "def test_extra():\n"
+            "    assert len([1, 2]) == 2\n"
+        )
+        tf.write_text(clean_refac, encoding="utf-8")
+        r_e = run_cli("diff", "audit", "--json", cwd=self.dir)
+        self.assertEqual(r_e.returncode, 0, r_e.stdout)
+
+    def test_41_unkeyed_filtered_immutable_non_empty_mask_binding(self):
+        """Deleting an already-empty row while emptying a surviving row is caught via row_non_empty_masks in both ordered & unordered modes."""
+        raw_rows = [
+            {"id": "0", "seq": "AAA", "text": ""},
+            {"id": "1", "seq": "BBB", "text": "important_payload"},
+            {"id": "2", "seq": "CCC", "text": "keep_me"},
+        ]
+        raw_p = self.write_jsonl("raw.jsonl", raw_rows)
+        work_p = self.write_jsonl("work.jsonl", raw_rows)
+
+        for mode, extra in (("ordered", []), ("unordered", ["--ignore-order"])):
+            mp = f"m_mask_{mode}.json"
+            self.write_jsonl("work.jsonl", raw_rows)
+            self.assertEqual(
+                run_cli("seal", "work.jsonl", "--immutable", "seq", "--allow-row-delta", "1", *extra, "--manifest", mp, cwd=self.dir).returncode,
+                0,
+            )
+
+            # 1. Legitimately delete already-empty row 0, keep row 1 & 2 intact -> PASS
+            good = [raw_rows[1], raw_rows[2]] if mode == "ordered" else [raw_rows[2], raw_rows[1]]
+            self.write_jsonl("work.jsonl", good)
+            self.assertEqual(run_cli("data", "verify", str(raw_p), str(work_p), "--immutable", "seq", "--allow-row-delta", "1", *extra, "--json", cwd=self.dir).returncode, 0)
+            self.assertEqual(run_cli("verify", "--manifest", mp, "--json", cwd=self.dir).returncode, 0)
+
+            # 2. Delete already-empty row 0 AND empty row 1's `text` (total empties stays 1!) -> CAUGHT!
+            sneaky = [{"id": "1", "seq": "BBB", "text": ""}, raw_rows[2]]
+            if mode == "unordered":
+                sneaky = list(reversed(sneaky))
+            self.write_jsonl("work.jsonl", sneaky)
+            r_dv = run_cli("data", "verify", str(raw_p), str(work_p), "--immutable", "seq", "--allow-row-delta", "1", *extra, "--json", cwd=self.dir)
+            r_mf = run_cli("verify", "--manifest", mp, "--json", cwd=self.dir)
+            self.assertEqual(r_dv.returncode, 1, f"{mode} data verify missed empty-row swap: {r_dv.stdout}")
+            self.assertEqual(r_mf.returncode, 1, f"{mode} manifest verify missed empty-row swap: {r_mf.stdout}")
+            self.assertIn("SILENT_EMPTY_FIELD", {v["code"] for v in json.loads(r_dv.stdout)["violations"]})
+            self.assertIn("SILENT_EMPTY_FIELD", {v["code"] for v in json.loads(r_mf.stdout)["violations"]})
+
+        # 3. Stripping row_non_empty_masks from schema v4 manifest -> EXIT 2
+        m4 = json.loads((self.dir / "m_mask_ordered.json").read_text(encoding="utf-8"))
+        del m4["datasets"]["work.jsonl"]["row_non_empty_masks"]
+        (self.dir / "m_mask_bad.json").write_text(json.dumps(m4), encoding="utf-8")
+        self.assertEqual(run_cli("verify", "--manifest", "m_mask_bad.json", "--json", cwd=self.dir).returncode, 2)
+
+    def test_42_hmac_manifest_signing_env_manifest_and_github_ci(self):
+        """HMAC signing blocks local agent re-sealing without key; DIFFSEAL_MANIFEST supports external path; github-ci template valid."""
+        ds = self.write_jsonl("data/sft.jsonl", [{"id": "1", "seq": "MKTVRQERLKSIVR"}])
+        ext_manifest = self.dir / "external_ro" / "seal.json"
+        key_file = self.dir / "secret.key"
+        key_file.write_text("super-secret-ci-hmac-key-2026\n", encoding="utf-8")
+
+        signed_env = {**os.environ, "DIFFSEAL_MANIFEST": str(ext_manifest), "DIFFSEAL_SIGNING_KEY": "super-secret-ci-hmac-key-2026"}
+        r_seal = run_cli("seal", "data/sft.jsonl", "--key", "id", "--immutable", "seq", "--json", cwd=self.dir, env=signed_env)
+        self.assertEqual(r_seal.returncode, 0, r_seal.stdout + r_seal.stderr)
+        self.assertTrue(json.loads(r_seal.stdout)["signed"])
+        self.assertTrue(ext_manifest.is_file())
+
+        # 1. Verify with matching key -> PASS & signature_verified=True
+        r_ok = run_cli("verify", "--require-signature", "--json", cwd=self.dir, env=signed_env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
+        self.assertTrue(json.loads(r_ok.stdout)["signature_verified"])
+
+        # 2. Verify with DIFFSEAL_SIGNING_KEY_FILE -> PASS
+        file_env = {**os.environ, "DIFFSEAL_MANIFEST": str(ext_manifest), "DIFFSEAL_SIGNING_KEY_FILE": str(key_file)}
+        r_file_ok = run_cli("verify", "--require-signature", "--json", cwd=self.dir, env=file_env)
+        self.assertEqual(r_file_ok.returncode, 0, r_file_ok.stdout)
+
+        # 3. Verify with WRONG key -> BLOCKED (MANIFEST_SIGNATURE_INVALID)
+        wrong_env = {**os.environ, "DIFFSEAL_MANIFEST": str(ext_manifest), "DIFFSEAL_SIGNING_KEY": "wrong-key"}
+        r_wrong = run_cli("verify", "--json", cwd=self.dir, env=wrong_env)
+        self.assertEqual(r_wrong.returncode, 1, r_wrong.stdout)
+        self.assertIn("MANIFEST_SIGNATURE_INVALID", {v["code"] for v in json.loads(r_wrong.stdout)["violations"]})
+
+        # 4. Rogue agent tampers data AND runs `seal --force` without signing key -> CI verify with key BLOCKS IT!
+        self.write_jsonl("data/sft.jsonl", [{"id": "1", "seq": "TAMPERED"}])
+        no_key_env = {k: v for k, v in os.environ.items() if k not in ("DIFFSEAL_SIGNING_KEY", "DIFFSEAL_SIGNING_KEY_FILE")}
+        no_key_env["DIFFSEAL_MANIFEST"] = str(ext_manifest)
+        self.assertEqual(run_cli("seal", "data/sft.jsonl", "--key", "id", "--immutable", "seq", "--force", cwd=self.dir, env=no_key_env).returncode, 0)
+        r_resealed = run_cli("verify", "--json", cwd=self.dir, env=signed_env)
+        self.assertEqual(r_resealed.returncode, 1, r_resealed.stdout)
+        self.assertIn("MANIFEST_SIGNATURE_INVALID", {v["code"] for v in json.loads(r_resealed.stdout)["violations"]})
+
+        # 5. --require-signature without any key env -> EXIT 2
+        r_nokey = run_cli("verify", "--require-signature", "--json", cwd=self.dir, env=no_key_env)
+        self.assertEqual(r_nokey.returncode, 2, r_nokey.stdout)
+
+        # 6. github-ci template prints workflow with DIFFSEAL_SIGNING_KEY and diff audit --base
+        r_ci = run_cli("hook", "print", "--target", "github-ci")
+        self.assertEqual(r_ci.returncode, 0, r_ci.stderr)
+        self.assertIn("DIFFSEAL_SIGNING_KEY", r_ci.stdout)
+        self.assertIn("diff audit --base", r_ci.stdout)
 
 
 if __name__ == "__main__":

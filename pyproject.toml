@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diffseal"
-version = "1.3.0"
+version = "1.4.0"
 description = "Zero-dependency deterministic guardrails that catch silent AI-agent data stripping, truncation, protected-path edits, and test weakening."
 readme = "README.md"
 license = { text = "MIT" }
