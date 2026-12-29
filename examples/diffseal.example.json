@@ -1,0 +1,8 @@
+{
+  "manifest": ".diffseal/manifest.json",
+  "protect": ["tests/", "eval/", "data/raw/"],
+  "key": "id",
+  "require": ["id", "wild_type_seq", "mutant_seq"],
+  "immutable": ["wild_type_seq", "label"],
+  "min_len_ratio": 0.85
+}

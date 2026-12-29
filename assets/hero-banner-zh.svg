@@ -81,7 +81,7 @@
   <g transform="translate(186, 224)">
     <rect x="0" y="0" width="246" height="34" rx="10" fill="#0F172A" stroke="#334155" stroke-width="1"/>
     <circle cx="16" cy="17" r="4" fill="#34D399"/>
-    <text x="28" y="21.5" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#CBD5E1">42 项测试 · 20×5 差分一致</text>
+    <text x="28" y="21.5" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#CBD5E1">43 项测试 · 20×5 差分一致</text>
 
     <rect x="260" y="0" width="252" height="34" rx="10" fill="#0F172A" stroke="#334155" stroke-width="1"/>
     <circle cx="276" cy="17" r="4" fill="#22D3EE"/>

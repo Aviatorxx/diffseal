@@ -1608,6 +1608,43 @@ class TestV140BoundaryOptimizations(unittest.TestCase):
         self.assertIn("DIFFSEAL_SIGNING_KEY", r_ci.stdout)
         self.assertIn("diff audit --base", r_ci.stdout)
 
+    def test_43_runnable_examples_and_svg_assets_integrity(self):
+        """Continuously verify bundled examples/ fixtures and XML validity of all README SVG assets."""
+        import xml.etree.ElementTree as ET
+
+        ex = REPO_ROOT / "examples"
+        r_clean = run_cli(
+            "data", "verify", str(ex / "sft_raw.jsonl"), str(ex / "sft_clean.jsonl"),
+            "--key", "id", "--immutable", "wild_type_seq,label", "--min-len-ratio", "0.85", "--json",
+        )
+        self.assertEqual(r_clean.returncode, 0, r_clean.stdout)
+
+        r_bad = run_cli(
+            "data", "verify", str(ex / "sft_raw.jsonl"), str(ex / "sft_tampered.jsonl"),
+            "--key", "id", "--immutable", "wild_type_seq,label", "--min-len-ratio", "0.85", "--json",
+        )
+        self.assertEqual(r_bad.returncode, 1, r_bad.stdout)
+        codes = {v["code"] for v in json.loads(r_bad.stdout)["violations"]}
+        self.assertTrue({"SILENT_EMPTY_FIELD", "PLACEHOLDER_SUBSTITUTION", "SILENT_TRUNCATION", "ROW_LINKAGE_MISMATCH"}.issubset(codes))
+
+        r_patch = run_cli("diff", "audit", "--diff-file", str(ex / "test_weakening.patch"), "--protect", "tests/", "--json")
+        self.assertEqual(r_patch.returncode, 1, r_patch.stdout)
+        pcodes = {v["code"] for v in json.loads(r_patch.stdout)["violations"]}
+        self.assertTrue({"PROTECTED_PATH_TOUCHED", "TEST_SKIP_INTRODUCED", "ASSERTION_COMMENTED_OUT", "EXCEPTION_SWALLOWED", "ASSERTIONS_REDUCED"}.issubset(pcodes))
+
+        # Validate example config parses cleanly
+        cfg_res = run_cli("--config", str(ex / "diffseal.example.json"), "doctor", "--json")
+        self.assertEqual(cfg_res.returncode, 0, cfg_res.stdout)
+
+        # Validate every SVG referenced by README.md / README.zh-CN.md exists and is valid XML
+        import re
+        for md_name in ("README.md", "README.zh-CN.md"):
+            txt = (REPO_ROOT / md_name).read_text(encoding="utf-8")
+            for src in re.findall(r'src="(assets/[^"]+)"', txt):
+                p = REPO_ROOT / src
+                self.assertTrue(p.is_file(), f"Missing asset in {md_name}: {src}")
+                ET.fromstring(p.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
